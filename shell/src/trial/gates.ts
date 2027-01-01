@@ -1,5 +1,5 @@
 import type { EscalationReport, IntentAuditState, PreFilterState } from "../types";
-import { normalizeVfsPath, VirtualWorkspace } from "./vfs";
+import { computeFileUnifiedDiff, normalizeVfsPath, VirtualWorkspace } from "./vfs";
 import { runBrowserCommand } from "./worker_runner";
 
 export interface ToolResult {
@@ -21,7 +21,6 @@ export async function sha256Hex(text: string): Promise<string> {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
-  // Deterministic fallback hash only if WebCrypto is unavailable on insecure origins
   let h1 = 0xdeadbeef ^ bytes.length;
   let h2 = 0x41c6ce57 ^ bytes.length;
   for (let i = 0; i < bytes.length; i++) {
@@ -36,6 +35,29 @@ export async function sha256Hex(text: string): Promise<string> {
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const clean = pattern.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  let re = "^";
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (ch === "*") {
+      if (clean[i + 1] === "*") {
+        re += ".*";
+        i += 1;
+        if (clean[i + 1] === "/") i += 1;
+      } else {
+        re += "[^/]*";
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else {
+      re += escapeRegExp(ch);
+    }
+  }
+  re += "$";
+  return new RegExp(re, "i");
 }
 
 function parsePlanSections(planMd: string): Map<string, string[]> {
@@ -83,7 +105,6 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
     }
   }
 
-  // 1. Validate allowlist
   const allowLines = sections.get("allowlist") ?? [];
   for (const raw of allowLines) {
     const item = stripBulletAndTicks(raw);
@@ -108,7 +129,6 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
     errors.push("## allowlist must list at least one in-workspace file path");
   }
 
-  // 2. Validate cited_files_and_symbols (disk/VFS existence + \b<symbol>\b check)
   const citedLines = sections.get("cited_files_and_symbols") ?? [];
   let citedCount = 0;
   for (const raw of citedLines) {
@@ -154,13 +174,11 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
     errors.push("## cited_files_and_symbols must cite at least one file/symbol");
   }
 
-  // 3. Validate milestones_or_steps
   const stepLines = (sections.get("milestones_or_steps") ?? []).filter((l) => l.trim().length > 0);
   if (stepLines.length === 0) {
     errors.push("## milestones_or_steps cannot be empty");
   }
 
-  // 4. Validate acceptance_command
   const accLines = (sections.get("acceptance_command") ?? [])
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("```"));
@@ -220,6 +238,7 @@ export class BrowserToolRuntime {
   private readonly vfs: VirtualWorkspace;
   private readonly observations = new Map<string, FileObservation>();
   private allowlist = new Set<string>();
+  private customExecutingAllowlist: string[] | null = null;
 
   constructor(vfs: VirtualWorkspace) {
     this.vfs = vfs;
@@ -228,6 +247,10 @@ export class BrowserToolRuntime {
   clearRunState(): void {
     this.observations.clear();
     this.allowlist.clear();
+  }
+
+  setExecutingCmdAllowlist(cmds: string[]): void {
+    this.customExecutingAllowlist = cmds.length > 0 ? [...cmds] : null;
   }
 
   setApprovedAllowlist(paths: string[]): void {
@@ -249,15 +272,81 @@ export class BrowserToolRuntime {
       this.observations.set(norm, { sha256: "", exists: false });
       return {
         ok: true,
-        data: { path: norm, exists: false, content: "", sha256: "" },
+        data: { path: norm, exists: false, content: "", total_lines: 0, sha256: "" },
       };
     }
     const hash = await sha256Hex(content);
     this.observations.set(norm, { sha256: hash, exists: true });
+
+    const allLines = content.split(/\r?\n/);
+    const totalLines = allLines.length;
+    const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
+    const endLine =
+      typeof args.end_line === "number"
+        ? Math.min(totalLines, Math.max(startLine, Math.floor(args.end_line)))
+        : totalLines;
+    const sliced =
+      startLine > 1 || endLine < totalLines
+        ? allLines.slice(startLine - 1, endLine).join("\n")
+        : content;
+    const preview = sliced.length > 4000 ? `${sliced.slice(0, 4000)}\n...[truncated]` : sliced;
+
     return {
       ok: true,
-      data: { path: norm, exists: true, content, sha256: hash, bytes: content.length },
+      data: {
+        path: norm,
+        exists: true,
+        content: sliced,
+        preview,
+        total_lines: totalLines,
+        start_line: startLine,
+        end_line: endLine,
+        sha256: hash,
+        bytes: content.length,
+      },
     };
+  }
+
+  listDir(args: Record<string, unknown>): ToolResult {
+    const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+    let prefix = "";
+    if (rawPath && rawPath !== "." && rawPath !== "/") {
+      const norm = normalizeVfsPath(rawPath);
+      if (!norm) return { ok: false, error: `Invalid directory path: ${rawPath}` };
+      prefix = norm;
+    }
+
+    const seenDirs = new Set<string>();
+    const entries: Array<{ name: string; path: string; type: "dir" | "file"; bytes: number }> = [];
+    for (const e of this.vfs.entries()) {
+      if (prefix && !e.path.startsWith(prefix + "/")) continue;
+      const rem = prefix ? e.path.slice(prefix.length + 1) : e.path;
+      const slash = rem.indexOf("/");
+      if (slash >= 0) {
+        const name = rem.slice(0, slash);
+        const dirPath = prefix ? `${prefix}/${name}` : name;
+        if (!seenDirs.has(dirPath)) {
+          seenDirs.add(dirPath);
+          entries.push({ name, path: dirPath, type: "dir", bytes: 0 });
+        }
+      } else {
+        entries.push({ name: rem, path: e.path, type: "file", bytes: e.bytes });
+      }
+    }
+    entries.sort((a, b) => (a.type !== b.type ? (a.type === "dir" ? -1 : 1) : a.name.localeCompare(b.name)));
+    return { ok: true, data: { path: prefix || ".", entries } };
+  }
+
+  glob(args: Record<string, unknown>): ToolResult {
+    const pattern = typeof args.pattern === "string" ? args.pattern.trim() : "";
+    if (!pattern) return { ok: false, error: "glob requires non-empty 'pattern'" };
+    const re = globToRegExp(pattern);
+    const files = this.vfs
+      .entries()
+      .map((e) => e.path)
+      .filter((p) => re.test(p))
+      .slice(0, 120);
+    return { ok: true, data: { pattern, count: files.length, files } };
   }
 
   searchRepo(args: Record<string, unknown>): ToolResult {
@@ -265,7 +354,7 @@ export class BrowserToolRuntime {
     if (!query) return { ok: false, error: "search_repo requires non-empty 'query'" };
     const scopeRaw = typeof args.path === "string" ? args.path : "";
     let scopePrefix = "";
-    if (scopeRaw) {
+    if (scopeRaw && scopeRaw !== ".") {
       const norm = normalizeVfsPath(scopeRaw);
       if (!norm) return { ok: false, error: `Invalid search path: ${scopeRaw}` };
       scopePrefix = norm;
@@ -293,7 +382,7 @@ export class BrowserToolRuntime {
     };
   }
 
-  draftPlan(phase: string, args: Record<string, unknown>): ToolResult {
+  async draftPlan(phase: string, args: Record<string, unknown>): Promise<ToolResult> {
     if (phase !== "Planning") {
       return { ok: false, error: `draft_plan is only allowed in Planning phase (current: ${phase})` };
     }
@@ -301,7 +390,8 @@ export class BrowserToolRuntime {
     if (!content.trim()) {
       return { ok: false, error: "draft_plan requires non-empty 'content'" };
     }
-    this.vfs.write("plan.md", content);
+    const w = await this.vfs.writeAndSync("plan.md", content);
+    if (!w.ok) return { ok: false, error: w.error };
     return {
       ok: true,
       data: { path: "plan.md", bytes: content.length },
@@ -393,14 +483,34 @@ export class BrowserToolRuntime {
     }
 
     const wasCreated = !obs.exists;
-    this.vfs.write(norm, nextContent);
+    const sync = await this.vfs.writeAndSync(norm, nextContent);
+    if (!sync.ok) return { ok: false, error: sync.error };
+
     const newHash = await sha256Hex(nextContent);
     this.observations.set(norm, { sha256: newHash, exists: true });
+    const diff = computeFileUnifiedDiff(norm, current ?? undefined, nextContent);
 
     return {
       ok: true,
-      data: { path: norm, created: wasCreated, bytes: nextContent.length, sha256: newHash },
+      data: {
+        path: norm,
+        created: wasCreated,
+        bytes: nextContent.length,
+        sha256: newHash,
+        diff,
+      },
     };
+  }
+
+  async writeFile(
+    phase: string,
+    tier: "L1" | "L2",
+    args: Record<string, unknown>
+  ): Promise<ToolResult> {
+    if (typeof args.content !== "string") {
+      return { ok: false, error: "write_file requires string 'content'" };
+    }
+    return this.editFile(phase, tier, { path: args.path, content: args.content });
   }
 
   async runCmd(phase: string, args: Record<string, unknown>): Promise<ToolResult> {
@@ -408,8 +518,15 @@ export class BrowserToolRuntime {
     if (!command.trim()) {
       return { ok: false, error: "run_cmd requires non-empty 'command'" };
     }
-    const allowlist = phase === "Planning" ? PLANNING_CMD_ALLOWLIST : EXECUTING_CMD_ALLOWLIST;
-    const res = await runBrowserCommand(command, allowlist, this.vfs, 4000, 8192);
+    const timeoutMs =
+      typeof args.timeout_ms === "number"
+        ? Math.min(15000, Math.max(500, Math.floor(args.timeout_ms)))
+        : 4000;
+    const allowlist =
+      phase === "Planning"
+        ? PLANNING_CMD_ALLOWLIST
+        : (this.customExecutingAllowlist ?? EXECUTING_CMD_ALLOWLIST);
+    const res = await runBrowserCommand(command, allowlist, this.vfs, timeoutMs, 8192);
     if (!res.allowed) {
       return { ok: false, error: res.rejection_reason ?? "Command rejected" };
     }
@@ -451,7 +568,7 @@ export class BrowserToolRuntime {
     };
   }
 
-  updatePlan(tier: "L1" | "L2", args: Record<string, unknown>): ToolResult {
+  async updatePlan(tier: "L1" | "L2", args: Record<string, unknown>): Promise<ToolResult> {
     if (tier !== "L2") {
       return {
         ok: false,
@@ -462,7 +579,8 @@ export class BrowserToolRuntime {
     if (!content.trim()) {
       return { ok: false, error: "update_plan requires non-empty 'content'" };
     }
-    this.vfs.write("plan.md", content);
+    const w = await this.vfs.writeAndSync("plan.md", content);
+    if (!w.ok) return { ok: false, error: w.error };
     return {
       ok: true,
       data: { path: "plan.md", bytes: content.length, resets_to: "PreFilterCheck" },

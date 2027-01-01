@@ -304,12 +304,22 @@ export async function runBrowserCommand(
 
   if (bin === "check") {
     const res = await runJsInWorker("", vfs.snapshotAll(), timeoutMs, true);
+    const htmlIssues: string[] = [];
+    let htmlChecked = 0;
+    for (const entry of vfs.entries()) {
+      if (entry.path.endsWith(".html") || entry.path.endsWith(".htm")) {
+        htmlChecked += 1;
+        const src = vfs.read(entry.path) ?? "";
+        if (!src.trim()) htmlIssues.push(`${entry.path}: empty HTML file`);
+      }
+    }
+    const extraOut = htmlChecked > 0 ? `\nHTML check OK (${htmlChecked} HTML files)` : "";
     return {
       allowed: true,
-      exit_code: res.exit_code,
+      exit_code: htmlIssues.length > 0 ? 1 : res.exit_code,
       timed_out: res.timed_out,
-      stdout: cap(res.stdout),
-      stderr: cap(res.stderr),
+      stdout: cap((res.stdout + extraOut).trim()),
+      stderr: cap([res.stderr, ...htmlIssues].filter(Boolean).join("\n")),
       duration_ms: Math.round(performance.now() - started),
     };
   }

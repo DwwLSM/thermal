@@ -3,9 +3,11 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  LocalEngineStatus,
   SessionLoadReply,
   SessionsReply,
   SessionState,
+  WebGpuStatus,
   WorkspaceFileReply,
   WorkspaceGitReply,
   WorkspaceReply,
@@ -72,4 +74,13 @@ export interface ThermalBackend {
   writeWorkspaceFile?(path: string, content: string): Promise<void>;
   resetWorkspace?(): Promise<SessionState>;
   exportWorkspaceZip?(): Promise<{ filename: string; blob: Blob }>;
+
+  // Optional WebGPU & Local Engine Bridge hooks (online web build only)
+  getWebGpuStatus?(): WebGpuStatus;
+  subscribeWebGpu?(cb: (status: WebGpuStatus) => void): () => void;
+  loadWebGpuModel?(modelId?: string): Promise<WebGpuStatus>;
+  unloadWebGpuModel?(): Promise<WebGpuStatus>;
+  getLocalEngineStatus?(): LocalEngineStatus;
+  connectLocalEngine?(url: string): Promise<LocalEngineStatus>;
+  disconnectLocalEngine?(): Promise<LocalEngineStatus>;
 }

@@ -237,3 +237,21 @@ export interface ApiReply {
   proposal_updated?: boolean;
   state?: SessionState;
 }
+
+export interface WebGpuStatus {
+  supported: boolean;
+  adapterInfo?: string;
+  state: "unloaded" | "loading" | "ready" | "error";
+  modelId: string;
+  progress: number;
+  progressText: string;
+  cached?: boolean;
+  error?: string;
+}
+
+export interface LocalEngineStatus {
+  connected: boolean;
+  url: string;
+  version?: string;
+  error?: string;
+}

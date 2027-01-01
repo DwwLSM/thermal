@@ -3,9 +3,11 @@ import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from
 import type {
   EventRecord,
   LayoutMode,
+  LocalEngineStatus,
   MaskedUserConfig,
   SessionState,
   StageMode,
+  WebGpuStatus,
 } from "../types";
 
 export interface StreamingOverlay {
@@ -158,25 +160,80 @@ function renderVerificationCard(ev: EventRecord): string {
 
 function renderIntentStream(params: {
   state: SessionState | null;
+  config: MaskedUserConfig | null;
   streaming: StreamingOverlay;
   hasKey: boolean;
   isTrial: boolean;
+  webGpuStatus?: WebGpuStatus | null;
+  localEngineStatus?: LocalEngineStatus | null;
 }): string {
-  const { state, streaming, hasKey, isTrial } = params;
+  const { state, config, streaming, hasKey, isTrial, webGpuStatus, localEngineStatus } = params;
   const msgs = state?.intent_messages ?? [];
   const items: string[] = [];
 
+  const usingWebGpu =
+    isTrial &&
+    !localEngineStatus?.connected &&
+    !config?.mock_mode &&
+    (config?.intent_provider_id === "browser-webgpu" ||
+      config?.l2_provider_id === "browser-webgpu" ||
+      config?.intent?.base_url === "webgpu://local");
+
   if (msgs.length === 0 && !streaming.intentText && !streaming.intentReasoning) {
+    const gpuPct = Math.round((webGpuStatus?.progress ?? 0) * 100);
+    const gpuModel = config?.intent?.model || webGpuStatus?.modelId || "Qwen3.5-4B-q4f16_1-MLC";
+    const gpuShort = gpuModel.split("-").slice(0, 2).join("-") || "Qwen3.5-4B";
+
+    let heroCta = "";
+    if (!hasKey && !isTrial) {
+      heroCta = `<button type="button" class="btn btn-primary" id="btn-hero-configure">Configure Model Provider</button>`;
+    } else if (usingWebGpu && webGpuStatus && webGpuStatus.state !== "ready") {
+      heroCta = `
+        <div class="webgpu-hero-card">
+          <div class="webgpu-box-head">
+            <span class="phase-dot ${
+              webGpuStatus.state === "loading"
+                ? "running"
+                : webGpuStatus.supported
+                  ? "warn"
+                  : "error"
+            }"></span>
+            <span>${
+              webGpuStatus.state === "loading"
+                ? `Loading ${escapeHtml(gpuModel)} (${gpuPct}%)`
+                : webGpuStatus.supported
+                  ? `On-Device WebGPU · ${escapeHtml(gpuModel)}`
+                  : "WebGPU Unavailable in This Browser"
+            }</span>
+          </div>
+          <div class="webgpu-progress-text">${escapeHtml(webGpuStatus.progressText)}</div>
+          ${
+            webGpuStatus.state === "loading"
+              ? `<div class="webgpu-progress-track"><div class="webgpu-progress-fill" style="width:${Math.max(3, gpuPct)}%"></div></div>`
+              : ""
+          }
+          <div class="webgpu-hero-actions">
+            ${
+              webGpuStatus.supported
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-hero-load-webgpu" ${webGpuStatus.state === "loading" ? "disabled" : ""}>${
+                    webGpuStatus.state === "loading"
+                      ? `Loading… ${gpuPct}%`
+                      : `Load ${escapeHtml(gpuShort)} (WebGPU, ~2.4 GB cached locally)`
+                  }</button>`
+                : ""
+            }
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-hero-configure">External API / Local Engine</button>
+          </div>
+        </div>
+      `;
+    }
+
     items.push(`
       <div class="empty-hero">
         <div class="empty-logo">T</div>
         <h2>What are we building?</h2>
         <p>Describe your task to scope a grounded <code>proposal.md</code>, or jump straight into Execution under L1/L2 hard gates.</p>
-        ${
-          !hasKey && !isTrial
-            ? `<button type="button" class="btn btn-primary" id="btn-hero-configure">Configure Model Provider</button>`
-            : ""
-        }
+        ${heroCta}
         <div class="starter-chips">
           <button type="button" class="starter-chip" data-starter="Inspect this repository and draft a proposal to fix the failing test.">Fix failing test</button>
           <button type="button" class="starter-chip" data-starter="Review the workspace architecture and suggest a focused refactoring proposal.">Refactor module</button>
@@ -437,6 +494,8 @@ export function renderMainStage(params: {
   popoverIndex: number;
   connected: boolean;
   isTrial: boolean;
+  webGpuStatus?: WebGpuStatus | null;
+  localEngineStatus?: LocalEngineStatus | null;
 }): string {
   const {
     sidebarCollapsed,
@@ -453,6 +512,8 @@ export function renderMainStage(params: {
     popoverIndex,
     connected,
     isTrial,
+    webGpuStatus,
+    localEngineStatus,
   } = params;
 
   const phase = state?.phase ?? "Idle";
@@ -469,7 +530,15 @@ export function renderMainStage(params: {
 
   const hasKey = Boolean(config?.l2?.has_api_key || config?.l1?.has_api_key || config?.intent?.has_api_key);
 
-  const intentHtml = renderIntentStream({ state, streaming, hasKey, isTrial });
+  const intentHtml = renderIntentStream({
+    state,
+    config,
+    streaming,
+    hasKey,
+    isTrial,
+    webGpuStatus,
+    localEngineStatus,
+  });
   const execHtml = renderExecutionStream({ state, events, streaming });
 
   let stageBodyHtml = "";
@@ -548,8 +617,13 @@ export function renderMainStage(params: {
         <div class="topbar-right">
           ${
             isTrial
-              ? `<span class="trial-pill">Web Trial (In-Browser VFS)</span>
-                 <a class="pill-btn" href="https://github.com/DwwLSM/thermal/releases" target="_blank" rel="noopener">Download Desktop</a>`
+              ? localEngineStatus?.connected
+                ? `<button type="button" class="trial-pill local-connected" id="btn-topbar-engine" title="Connected to local thermal-core"><span class="phase-dot success"></span>Local Engine</button>`
+                : webGpuStatus?.state === "ready"
+                  ? `<button type="button" class="trial-pill webgpu-ready" id="btn-topbar-engine" title="On-device WebGPU ready"><span class="phase-dot success"></span>WebGPU Ready</button>
+                     <a class="pill-btn" href="https://github.com/DwwLSM/thermal/releases" target="_blank" rel="noopener">Desktop</a>`
+                  : `<button type="button" class="trial-pill" id="btn-topbar-engine" title="Configure WebGPU, External API, or Local Engine">Web Workbench</button>
+                     <a class="pill-btn" href="https://github.com/DwwLSM/thermal/releases" target="_blank" rel="noopener">Desktop</a>`
               : ""
           }
           <div class="segmented" title="Layout Mode">
@@ -597,8 +671,19 @@ export function renderMainStage(params: {
 
       <footer class="footer-bar">
         <div class="footer-group">
-          <span><span class="conn-dot ${connected ? "" : "offline"}"></span> ${connected ? "Connected" : "Reconnecting"}</span>
+          <span><span class="conn-dot ${connected ? "" : "offline"}"></span> ${
+            isTrial && localEngineStatus?.connected
+              ? `Local Engine (${escapeHtml(localEngineStatus.url)})`
+              : connected
+                ? "Connected"
+                : "Reconnecting"
+          }</span>
           <span>${escapeHtml(activeTier)} · ${escapeHtml(activeModel)}</span>
+          ${
+            isTrial && webGpuStatus?.state === "loading"
+              ? `<span style="color:var(--accent)">WebGPU loading ${Math.round(webGpuStatus.progress * 100)}%…</span>`
+              : ""
+          }
         </div>
         <div class="footer-group">
           ${totalTok > 0 ? `<span>${tokLabel}</span>` : ""}

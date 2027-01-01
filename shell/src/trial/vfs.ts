@@ -17,7 +17,7 @@ export function createStarterFiles(conflictScenario = false): Map<string, string
   const files = new Map<string, string>();
   files.set(
     "README.md",
-    `# starter-calc (Thermal Browser Trial Workspace)\n\n` +
+    `# starter-calc (Thermal Web Workbench)\n\n` +
       `A small JavaScript utility project with a deliberate bug in \`add(a, b)\`.\n` +
       `Run \`node tests/test_math.js\` via Thermal's sandboxed Web Worker runner to verify fixes.\n`
   );
@@ -74,7 +74,11 @@ export function normalizeVfsPath(raw: string): string | null {
   return stack.length > 0 ? stack.join("/") : null;
 }
 
-function computeFileUnifiedDiff(path: string, before: string | undefined, after: string | undefined): string {
+export function computeFileUnifiedDiff(
+  path: string,
+  before: string | undefined,
+  after: string | undefined
+): string {
   if (before === after) return "";
   const oldLines = before !== undefined ? before.split("\n") : [];
   const newLines = after !== undefined ? after.split("\n") : [];
@@ -100,11 +104,84 @@ function computeFileUnifiedDiff(path: string, before: string | undefined, after:
   return lines.join("\n");
 }
 
+const SKIP_DIRS = new Set([".git", "node_modules", "build", "dist", ".vite", "runs", "target", ".next"]);
+const MAX_LOCAL_FILES = 250;
+const MAX_LOCAL_BYTES = 512_000;
+
+async function readDirectoryHandle(rootHandle: FileSystemDirectoryHandle): Promise<Map<string, string>> {
+  const loaded = new Map<string, string>();
+  async function walk(dir: FileSystemDirectoryHandle, prefix: string): Promise<void> {
+    const iter = (dir as unknown as {
+      entries: () => AsyncIterable<[string, FileSystemHandle]>;
+    }).entries();
+    for await (const [entryName, handle] of iter) {
+      if (loaded.size >= MAX_LOCAL_FILES) return;
+      const rel = prefix ? `${prefix}/${entryName}` : entryName;
+      if (handle.kind === "directory") {
+        if (SKIP_DIRS.has(entryName)) continue;
+        await walk(handle as FileSystemDirectoryHandle, rel);
+      } else {
+        try {
+          const file = await (handle as FileSystemFileHandle).getFile();
+          if (file.size > MAX_LOCAL_BYTES) continue;
+          const text = await file.text();
+          if (text.includes("\0")) continue;
+          loaded.set(rel, text);
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+  }
+  await walk(rootHandle, "");
+  return loaded;
+}
+
+async function writeToDirectoryHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relPath: string,
+  content: string
+): Promise<void> {
+  const parts = relPath.split("/").filter(Boolean);
+  if (parts.length === 0) return;
+  let dir = rootHandle;
+  for (let i = 0; i < parts.length - 1; i++) {
+    dir = await dir.getDirectoryHandle(parts[i]!, { create: true });
+  }
+  const fileHandle = await dir.getFileHandle(parts[parts.length - 1]!, { create: true });
+  const writable = await fileHandle.createWritable();
+  await writable.write(content);
+  await writable.close();
+}
+
+async function deleteFromDirectoryHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relPath: string
+): Promise<void> {
+  const parts = relPath.split("/").filter(Boolean);
+  if (parts.length === 0) return;
+  let dir = rootHandle;
+  for (let i = 0; i < parts.length - 1; i++) {
+    try {
+      dir = await dir.getDirectoryHandle(parts[i]!, { create: false });
+    } catch {
+      return;
+    }
+  }
+  try {
+    await dir.removeEntry(parts[parts.length - 1]!);
+  } catch {
+    // Ignore if already absent
+  }
+}
+
 export class VirtualWorkspace {
   name: string;
   private files: Map<string, string>;
   private baseline: Map<string, string>;
   private hasBaseline = false;
+  private dirHandle: FileSystemDirectoryHandle | null = null;
+  private readWriteEnabled = false;
 
   constructor(name = "vfs://starter-calc", conflictScenario = false) {
     this.name = name;
@@ -113,18 +190,46 @@ export class VirtualWorkspace {
     this.hasBaseline = true;
   }
 
+  isDiskBacked(): boolean {
+    return this.dirHandle !== null;
+  }
+
+  isReadWriteDisk(): boolean {
+    return this.dirHandle !== null && this.readWriteEnabled;
+  }
+
   resetToStarter(conflictScenario = false): void {
+    this.dirHandle = null;
+    this.readWriteEnabled = false;
     this.name = conflictScenario ? "vfs://starter-calc-conflict" : "vfs://starter-calc";
     this.files = createStarterFiles(conflictScenario);
     this.baseline = new Map(this.files);
     this.hasBaseline = true;
   }
 
-  loadFiles(name: string, nextFiles: Map<string, string>): void {
+  loadFiles(
+    name: string,
+    nextFiles: Map<string, string>,
+    dirHandle: FileSystemDirectoryHandle | null = null,
+    readWrite = false
+  ): void {
     this.name = name;
+    this.dirHandle = dirHandle;
+    this.readWriteEnabled = Boolean(dirHandle && readWrite);
     this.files = new Map(nextFiles);
     this.baseline = new Map(nextFiles);
     this.hasBaseline = true;
+  }
+
+  async refreshFromDisk(): Promise<boolean> {
+    if (!this.dirHandle) return false;
+    try {
+      const next = await readDirectoryHandle(this.dirHandle);
+      this.files = next;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   exists(rawPath: string): boolean {
@@ -142,7 +247,27 @@ export class VirtualWorkspace {
     const norm = normalizeVfsPath(rawPath);
     if (!norm) return false;
     this.files.set(norm, content);
+    if (this.dirHandle && this.readWriteEnabled) {
+      void writeToDirectoryHandle(this.dirHandle, norm, content).catch(() => {});
+    }
     return true;
+  }
+
+  async writeAndSync(rawPath: string, content: string): Promise<{ ok: boolean; error?: string }> {
+    const norm = normalizeVfsPath(rawPath);
+    if (!norm) return { ok: false, error: `Invalid workspace path: ${rawPath}` };
+    this.files.set(norm, content);
+    if (this.dirHandle && this.readWriteEnabled) {
+      try {
+        await writeToDirectoryHandle(this.dirHandle, norm, content);
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Local folder write failed for '${norm}': ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    return { ok: true };
   }
 
   entries(): VirtualFileEntry[] {
@@ -185,6 +310,28 @@ export class VirtualWorkspace {
     return true;
   }
 
+  async rollbackAsync(): Promise<boolean> {
+    if (!this.hasBaseline) return false;
+    const currentPaths = new Set(this.files.keys());
+    const baselinePaths = new Set(this.baseline.keys());
+    if (this.dirHandle && this.readWriteEnabled) {
+      // Remove newly created files not in baseline
+      for (const p of currentPaths) {
+        if (!baselinePaths.has(p)) {
+          await deleteFromDirectoryHandle(this.dirHandle, p);
+        }
+      }
+      // Restore modified or deleted baseline files
+      for (const [p, baseContent] of this.baseline.entries()) {
+        if (this.files.get(p) !== baseContent) {
+          await writeToDirectoryHandle(this.dirHandle, p, baseContent);
+        }
+      }
+    }
+    this.files = new Map(this.baseline);
+    return true;
+  }
+
   unifiedDiff(): string {
     const allPaths = new Set<string>([...this.baseline.keys(), ...this.files.keys()]);
     const chunks: string[] = [];
@@ -201,10 +348,12 @@ export async function pickLocalDirectoryIntoVfs(): Promise<{
   cancelled: boolean;
   name?: string;
   files?: Map<string, string>;
+  dirHandle?: FileSystemDirectoryHandle;
+  readWrite?: boolean;
   error?: string;
 }> {
   const picker = (window as unknown as {
-    showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
+    showDirectoryPicker?: (opts?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
   }).showDirectoryPicker;
 
   if (typeof picker !== "function") {
@@ -212,44 +361,32 @@ export async function pickLocalDirectoryIntoVfs(): Promise<{
       supported: false,
       cancelled: false,
       error:
-        "Browser folder picker (File System Access API) is supported in Chromium browsers. Using built-in in-memory starter workspace.",
+        "Local Folder Access (showDirectoryPicker) requires Chromium/Chrome/Edge. Using in-memory starter workspace (or connect Local Engine in Settings).",
     };
   }
 
   try {
-    const rootHandle = await picker();
-    const loaded = new Map<string, string>();
-    const SKIP_DIRS = new Set([".git", "node_modules", "build", "dist", ".vite", "runs"]);
-    const MAX_FILES = 80;
-    const MAX_BYTES = 200_000;
-
-    async function walk(dir: FileSystemDirectoryHandle, prefix: string): Promise<void> {
-      const iter = (dir as unknown as {
-        entries: () => AsyncIterable<[string, FileSystemHandle]>;
-      }).entries();
-      for await (const [entryName, handle] of iter) {
-        if (loaded.size >= MAX_FILES) return;
-        const rel = prefix ? `${prefix}/${entryName}` : entryName;
-        if (handle.kind === "directory") {
-          if (SKIP_DIRS.has(entryName)) continue;
-          await walk(handle as FileSystemDirectoryHandle, rel);
-        } else {
-          const file = await (handle as FileSystemFileHandle).getFile();
-          if (file.size > MAX_BYTES) continue;
-          const text = await file.text();
-          // Skip binary files containing null bytes
-          if (text.includes("\0")) continue;
-          loaded.set(rel, text);
-        }
+    let readWrite = true;
+    let rootHandle: FileSystemDirectoryHandle;
+    try {
+      rootHandle = await picker({ mode: "readwrite" });
+    } catch (rwErr) {
+      if (rwErr instanceof DOMException && rwErr.name === "AbortError") {
+        return { supported: true, cancelled: true };
       }
+      // Fallback to read-only if browser rejects readwrite mode
+      readWrite = false;
+      rootHandle = await picker({ mode: "read" });
     }
 
-    await walk(rootHandle, "");
+    const loaded = await readDirectoryHandle(rootHandle);
     return {
       supported: true,
       cancelled: false,
-      name: `vfs://${rootHandle.name}`,
+      name: `local://${rootHandle.name}`,
       files: loaded,
+      dirHandle: rootHandle,
+      readWrite,
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
@@ -258,7 +395,7 @@ export async function pickLocalDirectoryIntoVfs(): Promise<{
     return {
       supported: true,
       cancelled: false,
-      error: err instanceof Error ? err.message : "Failed to load local folder into VFS",
+      error: err instanceof Error ? err.message : "Failed to open local folder",
     };
   }
 }

@@ -92,13 +92,20 @@ std::string derive_title_from_text(const std::string& text) {
 
 void apply_local_cors(const httplib::Request& req, httplib::Response& res) {
     const std::string origin = req.get_header_value("Origin");
-    if (origin.rfind("http://127.0.0.1", 0) == 0 || origin.rfind("http://localhost", 0) == 0) {
+    if (origin.rfind("http://127.0.0.1", 0) == 0 ||
+        origin.rfind("http://localhost", 0) == 0 ||
+        origin == "https://dwwlsm.github.io") {
         res.set_header("Access-Control-Allow-Origin", origin);
+        res.set_header("Vary", "Origin");
     } else {
         res.set_header("Access-Control-Allow-Origin", "http://127.0.0.1:5173");
     }
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.set_header("Access-Control-Allow-Headers", "Content-Type");
+    if (req.get_header_value("Access-Control-Request-Private-Network") == "true" ||
+        origin == "https://dwwlsm.github.io") {
+        res.set_header("Access-Control-Allow-Private-Network", "true");
+    }
 }
 
 nlohmann::json planning_tools_schema() {

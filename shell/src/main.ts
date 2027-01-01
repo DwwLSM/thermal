@@ -21,10 +21,12 @@ import type {
   EventRecord,
   InspectorTab,
   LayoutMode,
+  LocalEngineStatus,
   MaskedUserConfig,
   SessionState,
   SessionSummary,
   StageMode,
+  WebGpuStatus,
 } from "./types";
 
 const isTrialMode = import.meta.env.VITE_THERMAL_MODE === "trial";
@@ -42,7 +44,7 @@ const SLASH_COMMANDS: PopoverOption[] = [
 ];
 
 class ThermalWorkbenchApp {
-  private readonly api: ThermalBackend;
+  private api!: ThermalBackend;
   private readonly root: HTMLElement;
 
   // Core data
@@ -51,6 +53,13 @@ class ThermalWorkbenchApp {
   private sessions: SessionSummary[] = [];
   private events: EventRecord[] = [];
   private connected = false;
+
+  // Online web build state (WebGPU & Local Engine Bridge)
+  private webGpuStatus: WebGpuStatus | null = null;
+  private localEngineStatus: LocalEngineStatus | null = null;
+  private localEngineUrlDraft = "http://127.0.0.1:7788";
+  private localEngineConnecting = false;
+  private lastGpuRenderMs = 0;
 
   // Layout & UI state
   private sidebarCollapsed = false;
@@ -107,7 +116,6 @@ class ThermalWorkbenchApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.api = createBackend();
     this.bindGlobalShortcuts();
     void this.bootstrap();
   }
@@ -133,33 +141,119 @@ class ThermalWorkbenchApp {
   private async bootstrap(): Promise<void> {
     this.render();
     try {
-      const [cfgRes, state, sessRes] = await Promise.all([
-        this.api.getConfig(),
-        this.api.getState(),
-        this.api.listSessions(),
-      ]);
-      if (cfgRes.ok && cfgRes.config) {
-        this.config = cfgRes.config;
-        this.activeTier = cfgRes.config.planner_tier;
+      this.api = await createBackend();
+      if (this.api.getLocalEngineStatus) {
+        this.localEngineStatus = this.api.getLocalEngineStatus();
+        this.localEngineUrlDraft = this.localEngineStatus.url || "http://127.0.0.1:7788";
       }
-      if (state) {
-        this.state = state;
+      if (this.api.subscribeWebGpu) {
+        this.api.subscribeWebGpu((st) => {
+          const prevState = this.webGpuStatus?.state;
+          this.webGpuStatus = st;
+          const now = performance.now();
+          if (prevState !== st.state || st.state !== "loading" || now - this.lastGpuRenderMs > 120) {
+            this.lastGpuRenderMs = now;
+            this.render();
+          }
+        });
       }
-      if (sessRes.ok && sessRes.sessions) {
-        this.sessions = sessRes.sessions;
-      }
-      await this.refreshWorkspaceTree("");
+      await this.reloadAllFromBackend();
     } catch (err) {
-      this.showToast(`Failed to connect to thermal-core: ${String(err)}`, true);
+      this.showToast(`Failed to connect to backend: ${String(err)}`, true);
     }
 
-    this.api.connectEvents(
-      (ev) => this.handleSseEvent(ev),
-      (conn) => {
-        this.connected = conn;
-        this.render();
+    if (this.api) {
+      this.api.connectEvents(
+        (ev) => this.handleSseEvent(ev),
+        (conn) => {
+          this.connected = conn;
+          this.render();
+        }
+      );
+    }
+    this.render();
+  }
+
+  private async reloadAllFromBackend(): Promise<void> {
+    const [cfgRes, state, sessRes] = await Promise.all([
+      this.api.getConfig(),
+      this.api.getState(),
+      this.api.listSessions(),
+    ]);
+    if (cfgRes.ok && cfgRes.config) {
+      this.config = cfgRes.config;
+      this.activeTier = cfgRes.config.planner_tier;
+    }
+    if (state) {
+      this.state = state;
+    }
+    if (sessRes.ok && sessRes.sessions) {
+      this.sessions = sessRes.sessions;
+    }
+    if (this.state?.run_id) {
+      const loaded = await this.api.loadSession(this.state.run_id);
+      if (loaded.ok && loaded.events) {
+        this.events = loaded.events;
       }
-    );
+    }
+    this.insp.treeByPath = {};
+    this.insp.expandedDirs.clear();
+    this.insp.selectedFile = null;
+    await this.refreshWorkspaceTree("");
+  }
+
+  private async triggerLoadWebGpu(): Promise<void> {
+    if (!this.api?.loadWebGpuModel) return;
+    const prov = this.settingsDraft?.providers.find((p) => p.preset === "webgpu");
+    const modelId = prov?.models[0] || this.webGpuStatus?.modelId || "Qwen3.5-4B-q4f16_1-MLC";
+    this.showToast(`Loading ${modelId} on WebGPU…`);
+    const st = await this.api.loadWebGpuModel(modelId);
+    this.webGpuStatus = st;
+    if (st.state === "ready") {
+      this.showToast(`${st.modelId} ready on WebGPU!`);
+    } else if (st.error) {
+      this.showToast(st.error, true);
+    }
+    this.render();
+  }
+
+  private async triggerUnloadWebGpu(): Promise<void> {
+    if (!this.api?.unloadWebGpuModel) return;
+    this.webGpuStatus = await this.api.unloadWebGpuModel();
+    this.showToast("Unloaded WebGPU model from GPU memory.");
+    this.render();
+  }
+
+  private async handleConnectLocalEngine(): Promise<void> {
+    if (!this.api?.connectLocalEngine) return;
+    const inp = this.root.querySelector<HTMLInputElement>("#local-engine-url");
+    if (inp) this.localEngineUrlDraft = inp.value.trim() || "http://127.0.0.1:7788";
+    this.localEngineConnecting = true;
+    this.render();
+    try {
+      const st = await this.api.connectLocalEngine(this.localEngineUrlDraft);
+      this.localEngineStatus = st;
+      if (st.connected) {
+        this.events = [];
+        await this.reloadAllFromBackend();
+        if (this.config) this.settingsDraft = buildSettingsDraft(this.config);
+        this.showToast(`Connected to Local Engine (${st.url}) — native shell & Git unlocked.`);
+      } else if (st.error) {
+        this.showToast(st.error, true);
+      }
+    } finally {
+      this.localEngineConnecting = false;
+      this.render();
+    }
+  }
+
+  private async handleDisconnectLocalEngine(): Promise<void> {
+    if (!this.api?.disconnectLocalEngine) return;
+    this.localEngineStatus = await this.api.disconnectLocalEngine();
+    this.events = [];
+    await this.reloadAllFromBackend();
+    if (this.config) this.settingsDraft = buildSettingsDraft(this.config);
+    this.showToast("Disconnected Local Engine — returned to in-browser workbench.");
     this.render();
   }
 
@@ -675,6 +769,8 @@ class ThermalWorkbenchApp {
     } else if (this.settingsTab === "workspace") {
       const wsEl = this.root.querySelector<HTMLInputElement>("#ws-path-input");
       if (wsEl) draft.workspacePath = wsEl.value.trim();
+      const leEl = this.root.querySelector<HTMLInputElement>("#local-engine-url");
+      if (leEl) this.localEngineUrlDraft = leEl.value.trim();
     } else if (this.settingsTab === "general") {
       const pt = this.root.querySelector<HTMLSelectElement>("#gen-planner-tier");
       const mm = this.root.querySelector<HTMLInputElement>("#gen-mock-mode");
@@ -697,7 +793,6 @@ class ThermalWorkbenchApp {
       compat: p.compat,
     }));
 
-    const activeProv = draft.providers.find((p) => p.id === draft.selectedProviderId);
     const payload: Record<string, unknown> = {
       providers: providersPayload,
       intent_provider_id: draft.intentProviderId,
@@ -710,11 +805,7 @@ class ThermalWorkbenchApp {
       permissions: draft.permissions,
     };
 
-    // For trial backend (single-endpoint compat) also forward active provider URL/key
-    if (isTrialMode && activeProv) {
-      payload.base_url = activeProv.base_url;
-      if (activeProv.draft_api_key) payload.api_key = activeProv.draft_api_key;
-      payload.compat = activeProv.compat;
+    if (isTrialMode) {
       payload.mock_mode = draft.mockMode;
     }
     return payload;
@@ -805,6 +896,8 @@ class ThermalWorkbenchApp {
       popoverIndex: this.popoverIndex,
       connected: this.connected,
       isTrial: isTrialMode,
+      webGpuStatus: this.webGpuStatus,
+      localEngineStatus: this.localEngineStatus,
     });
 
     const inspectorHtml = renderInspectorDrawer({
@@ -826,6 +919,10 @@ class ThermalWorkbenchApp {
             testing: this.settingsTesting,
             saving: this.settingsSaving,
             isTrial: isTrialMode,
+            webGpuStatus: this.webGpuStatus,
+            localEngineStatus: this.localEngineStatus,
+            localEngineUrlDraft: this.localEngineUrlDraft,
+            localEngineConnecting: this.localEngineConnecting,
           })
         : "";
 
@@ -897,6 +994,12 @@ class ThermalWorkbenchApp {
     });
     this.root.querySelector("#btn-hero-configure")?.addEventListener("click", () => {
       this.openSettings("models");
+    });
+    this.root.querySelector("#btn-hero-load-webgpu")?.addEventListener("click", () => {
+      void this.triggerLoadWebGpu();
+    });
+    this.root.querySelector("#btn-topbar-engine")?.addEventListener("click", () => {
+      this.openSettings(this.localEngineStatus?.connected ? "workspace" : "models");
     });
     this.root.querySelector("#btn-open-palette")?.addEventListener("click", () => {
       this.paletteOpen = true;
@@ -1274,6 +1377,43 @@ class ThermalWorkbenchApp {
       this.render();
     });
     this.root.querySelector("#btn-test-conn")?.addEventListener("click", () => void this.testSettingsConnection());
+    this.root.querySelector("#btn-webgpu-load")?.addEventListener("click", () => {
+      this.syncSettingsInputsIntoDraft();
+      void this.triggerLoadWebGpu();
+    });
+    this.root.querySelector("#btn-webgpu-unload")?.addEventListener("click", () => {
+      void this.triggerUnloadWebGpu();
+    });
+    this.root.querySelector("#btn-local-connect")?.addEventListener("click", () => {
+      void this.handleConnectLocalEngine();
+    });
+    this.root.querySelector("#btn-local-disconnect")?.addEventListener("click", () => {
+      void this.handleDisconnectLocalEngine();
+    });
+    // Auto-fill model when switching role provider dropdown
+    for (const [selId, role] of [
+      ["#role-intent-prov", "intent"],
+      ["#role-l1-prov", "l1"],
+      ["#role-l2-prov", "l2"],
+    ] as const) {
+      this.root.querySelector<HTMLSelectElement>(selId)?.addEventListener("change", () => {
+        if (!this.settingsDraft) return;
+        this.syncSettingsInputsIntoDraft();
+        const pid =
+          role === "intent"
+            ? this.settingsDraft.intentProviderId
+            : role === "l1"
+              ? this.settingsDraft.l1ProviderId
+              : this.settingsDraft.l2ProviderId;
+        const prov = this.settingsDraft.providers.find((p) => p.id === pid);
+        if (prov?.models[0]) {
+          if (role === "intent") this.settingsDraft.intentModel = prov.models[0];
+          else if (role === "l1") this.settingsDraft.l1Model = prov.models[0];
+          else this.settingsDraft.l2Model = prov.models[prov.models.length - 1] ?? prov.models[0];
+          this.render();
+        }
+      });
+    }
     this.root.querySelector("#btn-add-allow")?.addEventListener("click", () => {
       const inp = this.root.querySelector<HTMLInputElement>("#new-allow-cmd");
       const val = inp?.value.trim();

@@ -292,6 +292,20 @@ int main() {
         "application/json");
     assert(del_res && del_res->status == 200);
 
+    // 8. Verify CORS & Private Network Access headers for https://dwwlsm.github.io
+    httplib::Headers pages_headers{
+        {"Origin", "https://dwwlsm.github.io"},
+        {"Access-Control-Request-Private-Network", "true"},
+    };
+    auto cors_opt = cli.Options("/api/health", pages_headers);
+    assert(cors_opt && cors_opt->status == 204);
+    assert(cors_opt->get_header_value("Access-Control-Allow-Origin") == "https://dwwlsm.github.io");
+    assert(cors_opt->get_header_value("Access-Control-Allow-Private-Network") == "true");
+
+    auto cors_health = cli.Get("/api/health", pages_headers);
+    assert(cors_health && cors_health->status == 200);
+    assert(cors_health->get_header_value("Access-Control-Allow-Origin") == "https://dwwlsm.github.io");
+
     srv.stop();
     llm_srv.stop();
     llm_thread.join();

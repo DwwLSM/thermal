@@ -14,6 +14,7 @@ import type {
   SessionState,
   SessionSummary,
   StreamKind,
+  WebGpuStatus,
   WorkspaceFileReply,
   WorkspaceGitReply,
   WorkspaceInfo,
@@ -29,23 +30,33 @@ import {
 import {
   BrowserTrialSettings,
   callBrowserOpenAi,
+  ChatCompletionResult,
   ChatMessageParam,
+  createBuiltInWebGpuProvider,
   loadTrialSettings,
+  resolveRoleEndpoint,
   saveTrialSettings,
   StoredEndpoint,
+  StoredProviderProfile,
   testBrowserEndpoint,
   toMaskedUserConfig,
 } from "./openai_browser";
+import { BrowserSessionStore, PersistedSession } from "./session_store";
 import {
   DEFAULT_TRIAL_PROPOSAL,
   pickLocalDirectoryIntoVfs,
   VirtualWorkspace,
 } from "./vfs";
+import {
+  WEBGPU_DEFAULT_MODEL,
+  WEBGPU_PROVIDER_ID,
+  WebLlmBrowserEngine,
+} from "./webllm_engine";
 import { buildZipBlob } from "./zip";
 
 const L1_SYSTEM_PROMPT = [
   "1. Execute only the approved plan.md within the listed file allowlist.",
-  "2. Call read_file before every edit_file. Never guess file contents.",
+  "2. Call read_file before every edit_file or write_file. Never guess file contents.",
   "3. Cite observed file paths and command outputs; treat unobserved facts as unverified.",
   "4. Never modify plan.md or proposal.md during execution or expand scope.",
   "5. On any premise conflict, blocker, or forced workaround, stop immediately and call escalate.",
@@ -54,8 +65,8 @@ const L1_SYSTEM_PROMPT = [
 
 const L2_SYSTEM_PROMPT = [
   "1. Operate strictly within proposal.md invariants and Non-Goals.",
-  "2. In Planning, inspect the workspace via read_file/search_repo and call draft_plan with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command.",
-  "3. In Executing, follow plan.md and call read_file before edit_file.",
+  "2. In Planning, inspect the workspace via list_dir/glob/search_repo/read_file and call draft_plan with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command.",
+  "3. In Executing, follow plan.md and call read_file before edit_file or write_file.",
   "4. If a premise conflict appears, diagnose root cause from observed files and call update_plan before editing newly needed files.",
   "5. Report completion only with exit code 0 evidence from run_cmd.",
 ].join("\n");
@@ -63,16 +74,49 @@ const L2_SYSTEM_PROMPT = [
 const INTENT_SYSTEM_PROMPT =
   "You are the Intent collaborator for Thermal (UpwardOps). Help the user clarify objectives, invariants, and Non-Goals for their workspace. When asked to generate or update proposal.md, output a complete markdown document inside a ```markdown ... ``` fenced block starting with '# Proposal' containing '## Objective', '## Invariants', and '## Non-Goals'.";
 
+function deriveTitle(text: string): string {
+  const first = text.split(/\r?\n/)[0] ?? "";
+  const cleaned = first.replace(/[#`*]/g, "").trim().slice(0, 48);
+  return cleaned || "New Session";
+}
+
 function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Record<string, unknown>[] {
   const readFile = {
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a file inside the virtual workspace and record its SHA-256 hash.",
+      description: "Read a file inside workspace (optionally with start_line/end_line) and record its SHA-256 hash.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          start_line: { type: "integer" },
+          end_line: { type: "integer" },
+        },
+        required: ["path"],
+      },
+    },
+  };
+  const listDir = {
+    type: "function",
+    function: {
+      name: "list_dir",
+      description: "List files and subdirectories inside workspace.",
       parameters: {
         type: "object",
         properties: { path: { type: "string" } },
-        required: ["path"],
+      },
+    },
+  };
+  const globTool = {
+    type: "function",
+    function: {
+      name: "glob",
+      description: "Find files matching a glob pattern (e.g. '**/*.js', 'src/*').",
+      parameters: {
+        type: "object",
+        properties: { pattern: { type: "string" } },
+        required: ["pattern"],
       },
     },
   };
@@ -80,7 +124,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     type: "function",
     function: {
       name: "search_repo",
-      description: "Search text across files in the virtual workspace.",
+      description: "Search text across files in the workspace (grep).",
       parameters: {
         type: "object",
         properties: {
@@ -96,10 +140,13 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     function: {
       name: "run_cmd",
       description:
-        "Run an allowlisted command in the sandboxed browser runner (e.g. 'node tests/test_math.js', 'npm test', 'check', 'ls', 'git status').",
+        "Run an allowlisted command in the sandboxed runner (e.g. 'node tests/test_math.js', 'npm test', 'check', 'ls', 'git status').",
       parameters: {
         type: "object",
-        properties: { command: { type: "string" } },
+        properties: {
+          command: { type: "string" },
+          timeout_ms: { type: "integer" },
+        },
         required: ["command"],
       },
     },
@@ -108,6 +155,8 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
   if (phase === "Planning") {
     return [
       readFile,
+      listDir,
+      globTool,
       searchRepo,
       runCmd,
       {
@@ -131,7 +180,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     function: {
       name: "edit_file",
       description:
-        "Edit an allowlisted file after calling read_file. Provide { path, old_text, new_text } or { path, content }.",
+        "Edit an allowlisted file after calling read_file. Provide { path, old_text, new_text } or { path, content }. Returns unified diff.",
       parameters: {
         type: "object",
         properties: {
@@ -144,13 +193,31 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
       },
     },
   };
+  const writeFile = {
+    type: "function",
+    function: {
+      name: "write_file",
+      description: "Create or overwrite an allowlisted file after observing it via read_file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" },
+        },
+        required: ["path", "content"],
+      },
+    },
+  };
 
   if (tier === "L1") {
     // Physically omit update_plan for L1
     return [
       readFile,
+      listDir,
+      globTool,
       searchRepo,
       editFile,
+      writeFile,
       runCmd,
       {
         type: "function",
@@ -173,8 +240,11 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
 
   return [
     readFile,
+    listDir,
+    globTool,
     searchRepo,
     editFile,
+    writeFile,
     runCmd,
     {
       type: "function",
@@ -218,13 +288,19 @@ export class BrowserTrialBackend implements ThermalBackend {
   private settings: BrowserTrialSettings;
   private readonly vfs: VirtualWorkspace;
   private readonly runtime: BrowserToolRuntime;
+  private readonly store: BrowserSessionStore;
+  private readonly webllm: WebLlmBrowserEngine;
   private recentWorkspaces: string[];
+  private initPromise: Promise<void>;
+  private activeAbort: AbortController | null = null;
+  private stopFlag = false;
 
-  private runId = "trial-idle";
+  private runId = `web-${Date.now()}`;
+  private title = "New Session";
   private phase = "Idle";
   private tier: "L1" | "L2" = "L2";
   private busy = false;
-  private statusMessage = "Ready in browser VFS";
+  private statusMessage = "Ready";
   private proposalMd = DEFAULT_TRIAL_PROPOSAL;
   private planMd = "";
   private planRejections = 0;
@@ -243,16 +319,117 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.settings = loadTrialSettings();
     this.vfs = new VirtualWorkspace("vfs://starter-calc", false);
     this.runtime = new BrowserToolRuntime(this.vfs);
+    this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
+    this.store = new BrowserSessionStore();
+    this.webllm = new WebLlmBrowserEngine();
     this.recentWorkspaces = ["vfs://starter-calc"];
+    this.tier = this.settings.planner_tier;
+    this.initPromise = this.hydrateSessions();
+  }
+
+  private async hydrateSessions(): Promise<void> {
+    const saved = await this.store.listAll();
+    const activeId = this.store.getActiveSessionId();
+    const target =
+      (activeId ? saved.find((s) => s.id === activeId) : null) ?? saved[0] ?? null;
+
+    if (target) {
+      this.applyPersistedSession(target);
+      if (this.proposalMd) {
+        this.vfs.write("proposal.md", this.proposalMd);
+      }
+      if (this.planMd) {
+        this.vfs.write("plan.md", this.planMd);
+      }
+    } else {
+      await this.persistCurrentSession();
+    }
+  }
+
+  private applyPersistedSession(s: PersistedSession): void {
+    this.runId = s.id;
+    this.title = s.title || "New Session";
+    this.phase = s.phase || "Idle";
+    this.tier = s.tier === "L1" ? "L1" : "L2";
+    this.statusMessage = s.status_message || "Ready";
+    this.proposalMd = s.proposal_md ?? DEFAULT_TRIAL_PROPOSAL;
+    this.planMd = s.plan_md ?? "";
+    this.planRejections = s.plan_rejections ?? 0;
+    this.conflictDemo = Boolean(s.conflict_demo);
+    this.intentMessages = Array.isArray(s.intent_messages) ? [...s.intent_messages] : [];
+    this.events = Array.isArray(s.events) ? [...s.events] : [];
+    this.seq = s.seq ?? this.events.length;
+    this.prefilter = s.prefilter;
+    this.intentAudit = s.intent_audit;
+    this.escalation = s.escalation;
+    this.busy = false;
+    this.store.setActiveSessionId(this.runId);
+  }
+
+  private async persistCurrentSession(): Promise<void> {
+    const rec: PersistedSession = {
+      id: this.runId,
+      title: this.title,
+      workspace_path: this.vfs.name,
+      updated_at: new Date().toISOString(),
+      phase: this.phase,
+      tier: this.tier,
+      status_message: this.statusMessage,
+      proposal_md: this.proposalMd,
+      plan_md: this.planMd,
+      plan_rejections: this.planRejections,
+      conflict_demo: this.conflictDemo,
+      intent_messages: [...this.intentMessages],
+      events: [...this.events],
+      seq: this.seq,
+      prefilter: this.prefilter,
+      intent_audit: this.intentAudit,
+      escalation: this.escalation,
+    };
+    this.store.setActiveSessionId(this.runId);
+    await this.store.put(rec);
+  }
+
+  // WebGPU lifecycle hooks
+  getWebGpuStatus(): WebGpuStatus {
+    return this.webllm.getStatus();
+  }
+
+  subscribeWebGpu(cb: (status: WebGpuStatus) => void): () => void {
+    return this.webllm.subscribe(cb);
+  }
+
+  async loadWebGpuModel(modelId?: string): Promise<WebGpuStatus> {
+    const prov = this.settings.providers.find((p) => p.id === WEBGPU_PROVIDER_ID);
+    const chosen = modelId || prov?.models[0] || WEBGPU_DEFAULT_MODEL;
+    return this.webllm.loadModel(chosen);
+  }
+
+  async unloadWebGpuModel(): Promise<WebGpuStatus> {
+    return this.webllm.unloadModel();
+  }
+
+  getLocalEngineUrl(): string {
+    return this.settings.local_engine_url;
+  }
+
+  setLocalEngineUrl(url: string): void {
+    this.settings.local_engine_url = url.trim() || "http://127.0.0.1:7788";
+    saveTrialSettings(this.settings);
   }
 
   private workspaceInfo(): WorkspaceInfo {
+    const isDisk = this.vfs.isDiskBacked();
     return {
       path: this.vfs.name,
       exists: true,
-      is_git_repo: true, // Virtual snapshot/rollback enabled in browser VFS
+      is_git_repo: true,
       is_clean: this.vfs.isClean(),
-      branch: "vfs-snapshot",
+      branch: isDisk
+        ? this.vfs.isReadWriteDisk()
+          ? "local-rw"
+          : "local-ro"
+        : "vfs-snapshot",
     };
   }
 
@@ -309,6 +486,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private snapshotState(): SessionState {
     return {
       run_id: this.runId,
+      title: this.title,
       phase: this.phase,
       tier: this.tier,
       busy: this.busy,
@@ -316,8 +494,8 @@ export class BrowserTrialBackend implements ThermalBackend {
       proposal_md: this.proposalMd,
       plan_md: this.planMd,
       diff_preview: this.vfs.unifiedDiff(),
-      jsonl_log_path: `memory://${this.runId}.jsonl`,
-      diff_artifact_path: `memory://${this.runId}.diff`,
+      jsonl_log_path: `indexeddb://${this.runId}.jsonl`,
+      diff_artifact_path: `indexeddb://${this.runId}.diff`,
       plan_rejections: this.planRejections,
       conflict_demo: this.conflictDemo,
       mock_mode: this.settings.mock_mode,
@@ -329,6 +507,20 @@ export class BrowserTrialBackend implements ThermalBackend {
       intent_audit: this.intentAudit,
       escalation: this.escalation,
     };
+  }
+
+  private emitEphemeral(stream: StreamKind, type: string, payload: Record<string, unknown>): void {
+    if (!this.onEventCb) return;
+    this.onEventCb({
+      seq: 0,
+      ts: new Date().toISOString(),
+      run_id: this.runId,
+      stream,
+      type,
+      phase: this.phase,
+      tier: this.tier,
+      payload,
+    });
   }
 
   private emit(
@@ -362,9 +554,11 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.onEventCb = onEvent;
     this.onConnCb = onConnectionChange;
     onConnectionChange(true);
-    for (const ev of this.events) {
-      onEvent(ev);
-    }
+    void this.initPromise.then(() => {
+      for (const ev of this.events) {
+        onEvent(ev);
+      }
+    });
   }
 
   disconnectEvents(): void {
@@ -376,10 +570,12 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async getState(): Promise<SessionState | null> {
+    await this.initPromise;
     return this.snapshotState();
   }
 
   async getConfig(): Promise<ConfigReply> {
+    await this.initPromise;
     return {
       ok: true,
       config: toMaskedUserConfig(this.settings, this.vfs.name, this.recentWorkspaces),
@@ -387,37 +583,130 @@ export class BrowserTrialBackend implements ThermalBackend {
     };
   }
 
-  private applyEndpointPatch(target: StoredEndpoint, payload: Record<string, unknown>): void {
-    if (typeof payload.base_url === "string" && payload.base_url.trim()) {
-      target.base_url = payload.base_url.trim();
+  private isWebGpuEndpoint(ep: StoredEndpoint): boolean {
+    return ep.provider_id === WEBGPU_PROVIDER_ID || ep.preset === "webgpu" || ep.base_url === "webgpu://local";
+  }
+
+  private async callModel(
+    ep: StoredEndpoint,
+    messages: ChatMessageParam[],
+    options: {
+      tools?: Record<string, unknown>[];
+      maxTokens?: number;
+      temperature?: number;
+      streamKind: StreamKind;
     }
-    if (payload.clear_api_key === true) {
-      target.api_key = "";
-    } else if (typeof payload.api_key === "string" && payload.api_key.trim()) {
-      target.api_key = payload.api_key.trim();
+  ): Promise<ChatCompletionResult> {
+    const onTextDelta = (delta: string) => {
+      if (this.stopFlag) return;
+      this.emitEphemeral(
+        options.streamKind,
+        options.streamKind === "intent" ? "intent_chat_delta" : "exec_text_delta",
+        { delta }
+      );
+    };
+    const onReasoningDelta = (delta: string) => {
+      if (this.stopFlag) return;
+      this.emitEphemeral(
+        options.streamKind,
+        options.streamKind === "intent" ? "intent_reasoning_delta" : "exec_reasoning_delta",
+        { delta }
+      );
+    };
+
+    if (this.isWebGpuEndpoint(ep)) {
+      return this.webllm.streamChatCompletion(ep.model || WEBGPU_DEFAULT_MODEL, messages, {
+        tools: options.tools,
+        maxTokens: options.maxTokens,
+        temperature: options.temperature,
+        onTextDelta,
+        onReasoningDelta,
+      });
     }
-    if (typeof payload.compat === "object" && payload.compat !== null) {
-      const c = payload.compat as Record<string, unknown>;
-      if (typeof c.supports_developer_role === "boolean") {
-        target.compat.supports_developer_role = c.supports_developer_role;
-      }
-      if (typeof c.max_tokens_field === "string" && c.max_tokens_field.trim()) {
-        target.compat.max_tokens_field = c.max_tokens_field.trim();
-      }
-      if (typeof c.thinking_format === "string") {
-        target.compat.thinking_format = c.thinking_format;
-      }
+
+    this.activeAbort = new AbortController();
+    try {
+      return await callBrowserOpenAi(ep, messages, {
+        tools: options.tools,
+        maxTokens: options.maxTokens,
+        temperature: options.temperature,
+        stream: true,
+        signal: this.activeAbort.signal,
+        onTextDelta,
+        onReasoningDelta,
+      });
+    } finally {
+      this.activeAbort = null;
     }
   }
 
   async saveConfig(payload: Record<string, unknown>): Promise<ConfigReply> {
-    this.applyEndpointPatch(this.settings.l1, payload);
-    this.applyEndpointPatch(this.settings.l2, payload);
+    await this.initPromise;
+
+    if (Array.isArray(payload.providers)) {
+      const existingById = new Map(this.settings.providers.map((p) => [p.id, p]));
+      const nextProviders: StoredProviderProfile[] = [];
+      for (const item of payload.providers) {
+        if (!item || typeof item !== "object") continue;
+        const raw = item as Record<string, unknown>;
+        const id = String(raw.id ?? "").trim();
+        if (!id) continue;
+        const prev = existingById.get(id);
+        let apiKey = prev?.api_key ?? "";
+        if (raw.clear_api_key === true) {
+          apiKey = "";
+        } else if (typeof raw.api_key === "string" && raw.api_key.trim()) {
+          apiKey = raw.api_key.trim();
+        }
+        const compatRaw = (raw.compat as Record<string, unknown> | undefined) ?? {};
+        const modelsRaw = Array.isArray(raw.models)
+          ? raw.models.map(String).filter(Boolean)
+          : prev?.models ?? ["custom-model"];
+        nextProviders.push({
+          id,
+          name: String(raw.name ?? prev?.name ?? id),
+          preset: String(raw.preset ?? prev?.preset ?? "custom"),
+          base_url: String(raw.base_url ?? prev?.base_url ?? ""),
+          api_key_env: String(raw.api_key_env ?? prev?.api_key_env ?? "sessionStorage"),
+          api_key: apiKey,
+          models: modelsRaw.length > 0 ? modelsRaw : ["custom-model"],
+          timeout_ms: Number(raw.timeout_ms ?? prev?.timeout_ms ?? 60000),
+          compat: {
+            supports_developer_role: Boolean(
+              compatRaw.supports_developer_role ?? prev?.compat.supports_developer_role ?? false
+            ),
+            max_tokens_field: String(
+              compatRaw.max_tokens_field ?? prev?.compat.max_tokens_field ?? "max_tokens"
+            ),
+            thinking_format: String(
+              compatRaw.thinking_format ?? prev?.compat.thinking_format ?? "none"
+            ),
+          },
+        });
+      }
+      if (!nextProviders.some((p) => p.id === WEBGPU_PROVIDER_ID)) {
+        nextProviders.unshift(createBuiltInWebGpuProvider());
+      }
+      this.settings.providers = nextProviders;
+    }
+
+    if (typeof payload.intent_provider_id === "string") {
+      this.settings.intent_provider_id = payload.intent_provider_id;
+    }
+    if (typeof payload.intent_model === "string" && payload.intent_model.trim()) {
+      this.settings.intent_model = payload.intent_model.trim();
+    }
+    if (typeof payload.l1_provider_id === "string") {
+      this.settings.l1_provider_id = payload.l1_provider_id;
+    }
     if (typeof payload.l1_model === "string" && payload.l1_model.trim()) {
-      this.settings.l1.model = payload.l1_model.trim();
+      this.settings.l1_model = payload.l1_model.trim();
+    }
+    if (typeof payload.l2_provider_id === "string") {
+      this.settings.l2_provider_id = payload.l2_provider_id;
     }
     if (typeof payload.l2_model === "string" && payload.l2_model.trim()) {
-      this.settings.l2.model = payload.l2_model.trim();
+      this.settings.l2_model = payload.l2_model.trim();
     }
     if (payload.planner_tier === "L1" || payload.planner_tier === "L2") {
       this.settings.planner_tier = payload.planner_tier;
@@ -425,6 +714,26 @@ export class BrowserTrialBackend implements ThermalBackend {
     if (typeof payload.mock_mode === "boolean") {
       this.settings.mock_mode = payload.mock_mode;
     }
+    if (payload.permissions && typeof payload.permissions === "object") {
+      const p = payload.permissions as Record<string, unknown>;
+      if (Array.isArray(p.executing_allowlist)) {
+        this.settings.permissions.executing_allowlist = p.executing_allowlist
+          .map(String)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
+      }
+      if (typeof p.max_iterations === "number" && p.max_iterations >= 2) {
+        this.settings.permissions.max_iterations = Math.floor(p.max_iterations);
+      }
+      if (typeof p.max_plan_rejections === "number" && p.max_plan_rejections >= 1) {
+        this.settings.permissions.max_plan_rejections = Math.floor(p.max_plan_rejections);
+      }
+      if (typeof p.auto_rollback === "boolean") {
+        this.settings.permissions.auto_rollback = p.auto_rollback;
+      }
+    }
+
     saveTrialSettings(this.settings);
     return {
       ok: true,
@@ -434,28 +743,102 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
-    const ep: StoredEndpoint = {
-      ...this.settings.l2,
-      compat: { ...this.settings.l2.compat },
-    };
-    this.applyEndpointPatch(ep, payload);
-    if (typeof payload.l2_model === "string" && payload.l2_model.trim()) {
-      ep.model = payload.l2_model.trim();
+    await this.initPromise;
+    const targetId = typeof payload.provider_id === "string" ? payload.provider_id : "";
+
+    // Check if testing built-in Browser WebGPU provider
+    if (targetId === WEBGPU_PROVIDER_ID) {
+      const st = await this.webllm.probeSupport(
+        typeof payload.model === "string" && payload.model.trim()
+          ? payload.model.trim()
+          : WEBGPU_DEFAULT_MODEL
+      );
+      if (!st.supported) {
+        return {
+          ok: false,
+          http_status: 0,
+          latency_ms: 0,
+          model: st.modelId,
+          base_url: "webgpu://local",
+          error: st.progressText,
+        };
+      }
+      return {
+        ok: true,
+        http_status: 200,
+        latency_ms: 1,
+        model: st.modelId,
+        base_url: "webgpu://local",
+        reply_preview:
+          st.state === "ready"
+            ? `WebGPU ready (${st.adapterInfo || "GPU active"})`
+            : "WebGPU supported — click Load Qwen3.5-4B to download & compile",
+      };
     }
+
+    // Resolve matching draft provider from payload.providers or saved settings
+    let prov: StoredProviderProfile | undefined;
+    if (Array.isArray(payload.providers) && targetId) {
+      const raw = (payload.providers as Record<string, unknown>[]).find((p) => p?.id === targetId);
+      if (raw) {
+        const saved = this.settings.providers.find((p) => p.id === targetId);
+        const compatRaw = (raw.compat as Record<string, unknown> | undefined) ?? {};
+        prov = {
+          id: targetId,
+          name: String(raw.name ?? targetId),
+          preset: String(raw.preset ?? "custom"),
+          base_url: String(raw.base_url ?? ""),
+          api_key_env: String(raw.api_key_env ?? "sessionStorage"),
+          api_key:
+            typeof raw.api_key === "string" && raw.api_key.trim()
+              ? raw.api_key.trim()
+              : (saved?.api_key ?? ""),
+          models: Array.isArray(raw.models) ? raw.models.map(String) : ["custom-model"],
+          timeout_ms: Number(raw.timeout_ms ?? 30000),
+          compat: {
+            supports_developer_role: Boolean(compatRaw.supports_developer_role ?? false),
+            max_tokens_field: String(compatRaw.max_tokens_field ?? "max_tokens"),
+            thinking_format: String(compatRaw.thinking_format ?? "none"),
+          },
+        };
+      }
+    }
+    if (!prov) {
+      prov = this.settings.providers.find((p) => p.id === targetId) ?? this.settings.providers[1];
+    }
+
+    const ep: StoredEndpoint = prov
+      ? {
+          provider_id: prov.id,
+          preset: prov.preset,
+          base_url: prov.base_url,
+          api_key: prov.api_key,
+          model:
+            (typeof payload.model === "string" && payload.model.trim()) ||
+            prov.models[0] ||
+            "gpt-4o-mini",
+          timeout_ms: prov.timeout_ms,
+          compat: { ...prov.compat },
+        }
+      : resolveRoleEndpoint(this.settings, "l2");
+
     return testBrowserEndpoint(ep);
   }
 
   async setWorkspace(path: string): Promise<WorkspaceReply> {
+    await this.initPromise;
     const cleaned = path.trim();
     if (!cleaned || cleaned === "vfs://starter-calc") {
       this.vfs.resetToStarter(false);
     } else if (cleaned === "vfs://starter-calc-conflict") {
       this.vfs.resetToStarter(true);
+    } else if (cleaned === this.vfs.name) {
+      await this.vfs.refreshFromDisk();
     } else {
       return {
         ok: false,
         error:
-          "Browser trial uses an in-memory VFS (starter-calc). Click Browse… on Chromium to load a local folder, or download the Desktop binary for full local filesystem & Git access.",
+          "Click 'Open Local Folder' (Chromium File System Access API) to open a local project folder directly, select 'vfs://starter-calc', or connect Local Engine (http://127.0.0.1:7788) in Settings.",
       };
     }
     this.recordRecent(this.vfs.name);
@@ -467,6 +850,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async browseWorkspace(): Promise<WorkspaceReply> {
+    await this.initPromise;
     const picked = await pickLocalDirectoryIntoVfs();
     if (picked.cancelled) {
       return { ok: true, supported: picked.supported, cancelled: true };
@@ -478,12 +862,13 @@ export class BrowserTrialBackend implements ThermalBackend {
         error: picked.error ?? "Folder picker unavailable in this browser",
       };
     }
-    this.vfs.loadFiles(picked.name, picked.files);
+    this.vfs.loadFiles(picked.name, picked.files, picked.dirHandle ?? null, Boolean(picked.readWrite));
     const loadedProposal = this.vfs.read("proposal.md");
     if (loadedProposal) {
       this.proposalMd = loadedProposal;
     }
     this.recordRecent(picked.name);
+    await this.persistCurrentSession();
     return {
       ok: true,
       supported: true,
@@ -494,13 +879,17 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   private recordRecent(name: string): void {
-    this.recentWorkspaces = [name, ...this.recentWorkspaces.filter((x) => x !== name)].slice(0, 6);
+    this.recentWorkspaces = [name, ...this.recentWorkspaces.filter((x) => x !== name)].slice(0, 8);
   }
 
   async intentChat(
     message: string,
-    options: { reset?: boolean; generate_proposal?: boolean } = {}
+    options: { reset?: boolean; generate_proposal?: boolean; stream?: boolean; tier?: string } = {}
   ): Promise<ApiReply> {
+    await this.initPromise;
+    if (this.busy) {
+      return { ok: false, error: "A run is already in progress", state: this.snapshotState() };
+    }
     if (options.reset) {
       this.intentMessages = [];
     }
@@ -508,10 +897,14 @@ export class BrowserTrialBackend implements ThermalBackend {
     const effectiveUserMsg =
       trimmed ||
       (options.generate_proposal
-        ? "Synthesize a concise, grounded proposal.md for the current virtual workspace."
+        ? "Synthesize a concise, grounded proposal.md for the current workspace."
         : "");
     if (!effectiveUserMsg) {
       return { ok: false, error: "Message cannot be empty", state: this.snapshotState() };
+    }
+
+    if (this.intentMessages.length === 0 && this.title === "New Session") {
+      this.title = deriveTitle(effectiveUserMsg);
     }
 
     this.intentMessages.push({
@@ -523,16 +916,15 @@ export class BrowserTrialBackend implements ThermalBackend {
     if (this.settings.mock_mode) {
       const filesList = this.vfs
         .entries()
+        .slice(0, 12)
         .map((e) => `\`${e.path}\``)
         .join(", ");
       const generatedProposal = `# Proposal\n\n## Objective\n${
-        trimmed
-          ? trimmed
-          : "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
+        trimmed || "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
       }\n\n## Invariants\n- Preserve existing exports (\`add\`, \`clamp\`, \`formatSum\`).\n- Verify via \`node tests/test_math.js\` in the sandboxed Web Worker.\n\n## Non-Goals\n- Do not modify \`proposal.md\`.\n- Do not expand beyond the approved diff-path allowlist without L2 escalation.\n`;
       const reply = options.generate_proposal
-        ? `Synthesized \`proposal.md\` grounded in workspace files (${filesList}). Review and click **Push Proposal** to run Stage 1 PreFilter + Stage 2 Intent Audit.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``
-        : `Scoped against browser VFS (${filesList}). Click **Generate proposal.md** to write the structured proposal, or toggle **Offline Demo Mode** off in Settings to chat with your own OpenAI-compatible model.`;
+        ? `Synthesized \`proposal.md\` grounded in workspace files (${filesList}). Review and click **Push to Exe →**.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``
+        : `Scoped against workspace (${filesList}). Click **Draft Proposal** to write \`proposal.md\`, or disable Offline Demo Mode in Settings to use Browser WebGPU or your external API.`;
       this.intentMessages.push({
         role: "assistant",
         content: reply,
@@ -541,86 +933,135 @@ export class BrowserTrialBackend implements ThermalBackend {
       let proposalUpdated = false;
       if (options.generate_proposal) {
         this.proposalMd = generatedProposal;
-        this.vfs.write("proposal.md", generatedProposal);
+        await this.vfs.writeAndSync("proposal.md", generatedProposal);
         proposalUpdated = true;
       }
       this.emit("intent", "intent_chat_turn", {
         mock: true,
         proposal_updated: proposalUpdated,
       });
+      await this.persistCurrentSession();
       return { ok: true, reply, proposal_updated: proposalUpdated, state: this.snapshotState() };
     }
 
-    // Live BYOK browser fetch call
+    const ep = resolveRoleEndpoint(this.settings, "intent");
+    if (this.isWebGpuEndpoint(ep) && this.webllm.getStatus().state !== "ready") {
+      this.intentMessages.pop();
+      return {
+        ok: false,
+        error: `Load ${ep.model} (WebGPU) first using the Load button, or select an external API provider in Settings.`,
+        state: this.snapshotState(),
+      };
+    }
+
+    this.busy = true;
+    this.stopFlag = false;
+    this.statusMessage = `Chatting with ${ep.model}…`;
+
     const filesOverview = this.vfs
       .entries()
+      .slice(0, 60)
       .map((e) => `- ${e.path} (${e.bytes} B)`)
       .join("\n");
     const msgs: ChatMessageParam[] = [
       {
         role: "system",
-        content: `${INTENT_SYSTEM_PROMPT}\n\nCurrent virtual workspace (${this.vfs.name}):\n${filesOverview}\n\nCurrent proposal.md:\n${this.proposalMd}`,
+        content: `${INTENT_SYSTEM_PROMPT}\n\nCurrent workspace (${this.vfs.name}):\n${filesOverview}\n\nCurrent proposal.md:\n${this.proposalMd}`,
       },
       ...this.intentMessages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
-    const res = await callBrowserOpenAi(this.settings.l2, msgs, { maxTokens: 1600, temperature: 0.3 });
-    if (!res.ok) {
-      this.emit("intent", "intent_chat_error", {
-        http_status: res.http_status,
-        error: res.error,
-        cors_suspected: res.cors_suspected ?? false,
-      });
-      return { ok: false, error: res.error ?? "Intent chat failed", state: this.snapshotState() };
-    }
+    const runChat = async (): Promise<ApiReply> => {
+      try {
+        const res = await this.callModel(ep, msgs, {
+          maxTokens: 1600,
+          temperature: 0.3,
+          streamKind: "intent",
+        });
 
-    this.emit("intent", "llm_turn", {
-      purpose: "intent_chat",
-      model: this.settings.l2.model,
-      tokens_in: res.tokens_in,
-      tokens_out: res.tokens_out,
-      latency_ms: res.latency_ms,
-    });
+        if (!res.ok) {
+          this.emit("intent", "intent_chat_error", {
+            http_status: res.http_status,
+            error: res.error,
+            cors_suspected: res.cors_suspected ?? false,
+          });
+          await this.persistCurrentSession();
+          return { ok: false, error: res.error ?? "Intent chat failed", state: this.snapshotState() };
+        }
 
-    this.intentMessages.push({
-      role: "assistant",
-      content: res.content,
-      ts: new Date().toISOString(),
-    });
+        this.emit("intent", "llm_turn", {
+          purpose: "intent_chat",
+          model: ep.model,
+          tokens_in: res.tokens_in,
+          tokens_out: res.tokens_out,
+          latency_ms: res.latency_ms,
+        });
 
-    let proposalUpdated = false;
-    const extracted = extractProposalMarkdown(res.content);
-    if (extracted && (options.generate_proposal || res.content.includes("# Proposal"))) {
-      this.proposalMd = extracted;
-      this.vfs.write("proposal.md", extracted);
-      proposalUpdated = true;
-    }
+        this.intentMessages.push({
+          role: "assistant",
+          content: res.content,
+          reasoning: res.reasoning || undefined,
+          ts: new Date().toISOString(),
+        });
 
-    this.emit("intent", "intent_chat_turn", {
-      proposal_updated: proposalUpdated,
-      model: this.settings.l2.model,
-    });
-    return {
-      ok: true,
-      reply: res.content,
-      proposal_updated: proposalUpdated,
-      state: this.snapshotState(),
+        let proposalUpdated = false;
+        const extracted = extractProposalMarkdown(res.content);
+        if (extracted && (options.generate_proposal || res.content.includes("# Proposal"))) {
+          this.proposalMd = extracted;
+          await this.vfs.writeAndSync("proposal.md", extracted);
+          proposalUpdated = true;
+        }
+
+        this.emit("intent", "intent_chat_turn", {
+          proposal_updated: proposalUpdated,
+          model: ep.model,
+        });
+        await this.persistCurrentSession();
+        return {
+          ok: true,
+          reply: res.content,
+          reasoning: res.reasoning,
+          proposal_updated: proposalUpdated,
+          state: this.snapshotState(),
+        };
+      } finally {
+        this.busy = false;
+        this.statusMessage = `Phase: ${this.phase}`;
+        await this.persistCurrentSession();
+      }
     };
+
+    if (options.stream) {
+      void runChat();
+      return { ok: true, streaming: true, state: this.snapshotState() };
+    }
+    return runChat();
   }
 
   async pushProposal(
     content: string,
     options: { conflictDemo: boolean; mockMode: boolean; async?: boolean }
   ): Promise<ApiReply> {
+    await this.initPromise;
     if (this.busy) {
       return { ok: false, error: "A run is already in progress", state: this.snapshotState() };
     }
+
+    const plannerEp = resolveRoleEndpoint(
+      this.settings,
+      this.settings.planner_tier === "L1" ? "l1" : "l2"
+    );
+    const useMock = options.mockMode || this.settings.mock_mode;
+    if (!useMock && this.isWebGpuEndpoint(plannerEp) && this.webllm.getStatus().state !== "ready") {
+      return {
+        ok: false,
+        error: `Load ${plannerEp.model} (WebGPU) first, or assign an external API provider in Settings.`,
+        state: this.snapshotState(),
+      };
+    }
+
     this.proposalMd = content;
     this.conflictDemo = options.conflictDemo;
-    this.settings.mock_mode = options.mockMode;
-    this.runId = `trial-${Date.now()}`;
-    this.events = [];
-    this.seq = 0;
     this.planMd = "";
     this.planRejections = 0;
     this.prefilter = undefined;
@@ -629,26 +1070,27 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.tier = this.settings.planner_tier;
     this.phase = "Planning";
     this.busy = true;
-    this.statusMessage = `Planning with ${this.tier} in browser VFS...`;
+    this.stopFlag = false;
+    this.statusMessage = `Planning with ${this.tier} (${useMock ? "demo" : plannerEp.model})…`;
     this.runtime.clearRunState();
+    this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
 
-    // Seed clean conflict demo workspace if conflict demo is toggled in Offline Demo Mode
-    if (this.settings.mock_mode && this.vfs.name.startsWith("vfs://starter-calc")) {
+    if (useMock && this.vfs.name.startsWith("vfs://starter-calc")) {
       this.vfs.resetToStarter(this.conflictDemo);
     }
-    this.vfs.write("proposal.md", this.proposalMd);
+    await this.vfs.writeAndSync("proposal.md", this.proposalMd);
     this.vfs.takeBaselineSnapshot();
 
     this.emit("intent", "proposal_pushed", {
       bytes: content.length,
       workspace: this.vfs.name,
-      mock_mode: this.settings.mock_mode,
+      mock_mode: useMock,
       conflict_demo: this.conflictDemo,
     });
 
     const runPlanning = async () => {
       try {
-        if (this.settings.mock_mode) {
+        if (useMock) {
           await this.runMockPlanning();
         } else {
           await this.runLivePlanning();
@@ -664,6 +1106,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           this.phase === "IntentAudit"
             ? "Plan verified — ready to approve"
             : `Phase: ${this.phase}`;
+        await this.persistCurrentSession();
       }
     };
 
@@ -678,9 +1121,19 @@ export class BrowserTrialBackend implements ThermalBackend {
   private async runMockPlanning(): Promise<void> {
     await sleep(160);
     const r1 = await this.runtime.readFile({ path: "src/math.js" });
-    this.emit("execution", "tool_call", { tool: "read_file", path: "src/math.js", ok: r1.ok });
+    this.emit("execution", "tool_call", {
+      tool: "read_file",
+      args: { path: "src/math.js" },
+      data: r1.data,
+      ok: r1.ok,
+    });
     const r2 = await this.runtime.readFile({ path: "tests/test_math.js" });
-    this.emit("execution", "tool_call", { tool: "read_file", path: "tests/test_math.js", ok: r2.ok });
+    this.emit("execution", "tool_call", {
+      tool: "read_file",
+      args: { path: "tests/test_math.js" },
+      data: r2.data,
+      ok: r2.ok,
+    });
 
     this.emit("execution", "llm_turn", {
       purpose: "planning",
@@ -688,20 +1141,27 @@ export class BrowserTrialBackend implements ThermalBackend {
       tokens_in: 410,
       tokens_out: 185,
       latency_ms: 140,
+      content: "Inspected `src/math.js` and `tests/test_math.js`. Drafting scoped `plan.md`.",
     });
 
     const draft = `# Plan\n\n## allowlist\n- src/math.js\n\n## cited_files_and_symbols\n- src/math.js: add, normalize\n- tests/test_math.js: add\n\n## milestones_or_steps\n1. Inspect \`src/math.js\` and fix \`add(a, b)\` operator from subtraction to addition.\n2. Run \`node tests/test_math.js\` inside the sandboxed Web Worker and verify exit code 0.\n\n## acceptance_command\nnode tests/test_math.js\n`;
 
-    const draftRes = this.runtime.draftPlan("Planning", { content: draft });
-    this.emit("intent", "tool_call", { tool: "draft_plan", ok: draftRes.ok, bytes: draft.length });
+    const draftRes = await this.runtime.draftPlan("Planning", { content: draft });
+    this.emit("intent", "tool_call", {
+      tool: "draft_plan",
+      ok: draftRes.ok,
+      bytes: draft.length,
+      plan_md: draft,
+    });
     this.planMd = draft;
     await this.runVerificationGate();
   }
 
   private async runLivePlanning(): Promise<void> {
-    const ep = this.tier === "L1" ? this.settings.l1 : this.settings.l2;
+    const ep = resolveRoleEndpoint(this.settings, this.tier === "L1" ? "l1" : "l2");
     const filesList = this.vfs
       .entries()
+      .slice(0, 80)
       .map((e) => `- ${e.path}`)
       .join("\n");
 
@@ -709,14 +1169,24 @@ export class BrowserTrialBackend implements ThermalBackend {
       { role: "system", content: L2_SYSTEM_PROMPT },
       {
         role: "user",
-        content: `Inspect this virtual workspace and call draft_plan to produce plan.md.\n\nFiles:\n${filesList}\n\nproposal.md:\n${this.proposalMd}\n\nRemember: plan.md MUST contain exact headings:\n## allowlist\n## cited_files_and_symbols\n## milestones_or_steps\n## acceptance_command\nFor JS tests, use 'node tests/test_math.js' or 'check' as the acceptance command.`,
+        content: `Inspect this workspace and call draft_plan to produce plan.md.\n\nFiles:\n${filesList}\n\nproposal.md:\n${this.proposalMd}\n\nRemember: plan.md MUST contain exact headings:\n## allowlist\n## cited_files_and_symbols\n## milestones_or_steps\n## acceptance_command\nFor browser JS tests, use 'node tests/test_math.js', 'npm test', or 'check' as the acceptance command.`,
       },
     ];
 
     const tools = makeToolSchemas("Planning", this.tier);
-    for (let iter = 0; iter < 8; iter++) {
-      this.statusMessage = `Planning turn ${iter + 1} (${ep.model})...`;
-      const res = await callBrowserOpenAi(ep, messages, { tools, maxTokens: 1600 });
+    const maxIters = Math.min(12, Math.max(4, this.settings.permissions.max_iterations));
+    for (let iter = 0; iter < maxIters; iter++) {
+      if (this.stopFlag) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", { reason: "Stopped by user" });
+        return;
+      }
+      this.statusMessage = `Planning turn ${iter + 1} (${ep.model})…`;
+      const res = await this.callModel(ep, messages, {
+        tools,
+        maxTokens: 1600,
+        streamKind: "execution",
+      });
       if (!res.ok) {
         this.phase = "Halted";
         this.emit("execution", "circuit_breaker_halt", {
@@ -728,6 +1198,8 @@ export class BrowserTrialBackend implements ThermalBackend {
       this.emit("execution", "llm_turn", {
         purpose: "planning",
         model: ep.model,
+        content: res.content,
+        reasoning: res.reasoning,
         tokens_in: res.tokens_in,
         tokens_out: res.tokens_out,
         latency_ms: res.latency_ms,
@@ -742,11 +1214,21 @@ export class BrowserTrialBackend implements ThermalBackend {
 
       if (res.tool_calls.length === 0) {
         if (res.content.includes("## allowlist") && res.content.includes("## acceptance_command")) {
-          const dr = this.runtime.draftPlan("Planning", { content: res.content });
-          this.emit("intent", "tool_call", { tool: "draft_plan", ok: dr.ok, fallback: true });
+          const dr = await this.runtime.draftPlan("Planning", { content: res.content });
+          this.emit("intent", "tool_call", {
+            tool: "draft_plan",
+            ok: dr.ok,
+            fallback: true,
+            plan_md: res.content,
+          });
           this.planMd = res.content;
-          await this.runVerificationGate();
-          return;
+          const passed = await this.runVerificationGate();
+          if (passed || this.phase === "Halted") return;
+          messages.push({
+            role: "user",
+            content: `Stage 1/2 verification rejected plan.md:\n${(this.prefilter?.errors ?? []).join("\n")}\nFix the plan and call draft_plan again.`,
+          });
+          continue;
         }
         messages.push({
           role: "user",
@@ -768,21 +1250,30 @@ export class BrowserTrialBackend implements ThermalBackend {
         let toolOut: { ok: boolean; data?: Record<string, unknown>; error?: string };
         if (name === "read_file") {
           toolOut = await this.runtime.readFile(args);
+        } else if (name === "list_dir") {
+          toolOut = this.runtime.listDir(args);
+        } else if (name === "glob") {
+          toolOut = this.runtime.glob(args);
         } else if (name === "search_repo") {
           toolOut = this.runtime.searchRepo(args);
         } else if (name === "run_cmd") {
           toolOut = await this.runtime.runCmd("Planning", args);
         } else if (name === "draft_plan") {
-          toolOut = this.runtime.draftPlan("Planning", args);
+          toolOut = await this.runtime.draftPlan("Planning", args);
           this.emit("intent", toolOut.ok ? "tool_call" : "tool_blocked", {
             tool: "draft_plan",
             ok: toolOut.ok,
             error: toolOut.error,
+            plan_md: toolOut.ok ? String(args.content ?? "") : undefined,
           });
           if (toolOut.ok) {
             this.planMd = String(args.content ?? "");
-            await this.runVerificationGate();
-            return;
+            const passed = await this.runVerificationGate();
+            if (passed || this.phase === "Halted") return;
+            toolOut = {
+              ok: false,
+              error: `Plan verification failed: ${(this.prefilter?.errors ?? this.intentAudit?.violations ?? []).join("; ")}`,
+            };
           }
         } else {
           toolOut = { ok: false, error: `Tool '${name}' is not allowed in Planning phase` };
@@ -792,6 +1283,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           this.emit("execution", toolOut.ok ? "tool_call" : "tool_blocked", {
             tool: name,
             args,
+            data: toolOut.data,
             ok: toolOut.ok,
             error: toolOut.error,
           });
@@ -811,6 +1303,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   private async runVerificationGate(): Promise<boolean> {
+    const maxRej = Math.max(1, this.settings.permissions.max_plan_rejections || 3);
     this.phase = "PreFilterCheck";
     this.prefilter = runStage1PreFilter(this.planMd, this.vfs);
 
@@ -820,10 +1313,10 @@ export class BrowserTrialBackend implements ThermalBackend {
         errors: this.prefilter.errors,
         rejections: this.planRejections,
       });
-      if (this.planRejections >= 3) {
+      if (this.planRejections >= maxRej) {
         this.phase = "Halted";
         this.emit("execution", "circuit_breaker_halt", {
-          reason: `max_plan_rejections (${this.planRejections}/3) exceeded`,
+          reason: `max_plan_rejections (${this.planRejections}/${maxRej}) exceeded`,
         });
       } else {
         this.phase = "Planning";
@@ -844,7 +1337,7 @@ export class BrowserTrialBackend implements ThermalBackend {
         summary: this.intentAudit.summary,
         violations: this.intentAudit.violations,
       });
-      this.phase = this.planRejections >= 3 ? "Halted" : "Planning";
+      this.phase = this.planRejections >= maxRej ? "Halted" : "Planning";
       return false;
     }
 
@@ -857,28 +1350,34 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async verifyPlan(planMd?: string): Promise<ApiReply> {
+    await this.initPromise;
     if (planMd !== undefined) {
       this.planMd = planMd;
-      this.vfs.write("plan.md", planMd);
+      await this.vfs.writeAndSync("plan.md", planMd);
     }
     if (!this.planMd.trim()) {
       return { ok: false, error: "No plan.md available to verify", state: this.snapshotState() };
     }
     await this.runVerificationGate();
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
   async rejectPlan(reason: string): Promise<ApiReply> {
+    await this.initPromise;
+    const maxRej = Math.max(1, this.settings.permissions.max_plan_rejections || 3);
     this.planRejections += 1;
-    this.phase = this.planRejections >= 3 ? "Halted" : "Planning";
+    this.phase = this.planRejections >= maxRej ? "Halted" : "Planning";
     this.emit("intent", "intent_audit_rejected", {
       reason: reason || "User rejected plan",
       rejections: this.planRejections,
     });
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
   async approvePlan(asyncRun = true): Promise<ApiReply> {
+    await this.initPromise;
     if (this.phase !== "IntentAudit" || !this.prefilter?.passed) {
       return {
         ok: false,
@@ -887,12 +1386,23 @@ export class BrowserTrialBackend implements ThermalBackend {
       };
     }
 
+    const l1Ep = resolveRoleEndpoint(this.settings, "l1");
+    if (!this.settings.mock_mode && this.isWebGpuEndpoint(l1Ep) && this.webllm.getStatus().state !== "ready") {
+      return {
+        ok: false,
+        error: `Load ${l1Ep.model} (WebGPU) first, or assign an external API provider to Tier L1 in Settings.`,
+        state: this.snapshotState(),
+      };
+    }
+
     this.vfs.takeBaselineSnapshot();
     this.runtime.setApprovedAllowlist(this.prefilter.allowlist);
+    this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
     this.tier = "L1";
     this.phase = "Executing";
     this.busy = true;
-    this.statusMessage = "Executing approved plan under L1 hard gates...";
+    this.stopFlag = false;
+    this.statusMessage = "Executing approved plan under L1 hard gates…";
     this.emit("intent", "plan_approved", {
       allowlist: this.prefilter.allowlist,
       acceptance_command: this.prefilter.acceptance_command,
@@ -913,6 +1423,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       } finally {
         this.busy = false;
         this.statusMessage = `Phase: ${this.phase}`;
+        await this.persistCurrentSession();
       }
     };
 
@@ -929,8 +1440,8 @@ export class BrowserTrialBackend implements ThermalBackend {
     const readRes = await this.runtime.readFile({ path: "src/math.js" });
     this.emit("execution", "tool_call", {
       tool: "read_file",
-      path: "src/math.js",
-      sha256: readRes.data?.sha256,
+      args: { path: "src/math.js" },
+      data: readRes.data,
       ok: readRes.ok,
     });
 
@@ -940,6 +1451,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       tokens_in: 360,
       tokens_out: 120,
       latency_ms: 110,
+      content: "Updating `add(a, b)` in `src/math.js` and running acceptance test.",
     });
 
     const editRes = await this.runtime.editFile("Executing", "L1", {
@@ -949,7 +1461,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     });
     this.emit("execution", editRes.ok ? "tool_call" : "tool_blocked", {
       tool: "edit_file",
-      path: "src/math.js",
+      args: { path: "src/math.js" },
       ok: editRes.ok,
       data: editRes.data,
       error: editRes.error,
@@ -976,11 +1488,11 @@ export class BrowserTrialBackend implements ThermalBackend {
       return;
     }
 
-    // Conflict scenario: L1 discovers root cause in src/normalize.js, gets physically blocked from out-of-allowlist & plan.md edits, then escalates cleanly!
     const normRead = await this.runtime.readFile({ path: "src/normalize.js" });
     this.emit("execution", "tool_call", {
       tool: "read_file",
-      path: "src/normalize.js",
+      args: { path: "src/normalize.js" },
+      data: normRead.data,
       ok: normRead.ok,
     });
 
@@ -991,7 +1503,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     });
     this.emit("execution", "tool_blocked", {
       tool: "edit_file",
-      path: "src/normalize.js",
+      args: { path: "src/normalize.js" },
       error: blockedAllow.error,
     });
 
@@ -1001,7 +1513,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     });
     this.emit("execution", "tool_blocked", {
       tool: "edit_file",
-      path: "plan.md",
+      args: { path: "plan.md" },
       error: blockedPlan.error,
     });
 
@@ -1020,6 +1532,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async escalateToL2(asyncRun = true): Promise<ApiReply> {
+    await this.initPromise;
     if (this.phase !== "Escalated") {
       return {
         ok: false,
@@ -1028,10 +1541,20 @@ export class BrowserTrialBackend implements ThermalBackend {
       };
     }
 
+    const l2Ep = resolveRoleEndpoint(this.settings, "l2");
+    if (!this.settings.mock_mode && this.isWebGpuEndpoint(l2Ep) && this.webllm.getStatus().state !== "ready") {
+      return {
+        ok: false,
+        error: `Load ${l2Ep.model} (WebGPU) first, or assign an external API provider to Tier L2 in Settings.`,
+        state: this.snapshotState(),
+      };
+    }
+
     this.tier = "L2";
     this.phase = "Executing";
     this.busy = true;
-    this.statusMessage = "Elevated to L2 — updating plan & re-verifying...";
+    this.stopFlag = false;
+    this.statusMessage = "Elevated to L2 — updating plan & re-verifying…";
     this.emit("execution", "elevated_to_l2", {
       escalation: this.escalation,
     });
@@ -1051,6 +1574,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       } finally {
         this.busy = false;
         this.statusMessage = `Phase: ${this.phase}`;
+        await this.persistCurrentSession();
       }
     };
 
@@ -1070,15 +1594,21 @@ export class BrowserTrialBackend implements ThermalBackend {
       tokens_in: 520,
       tokens_out: 210,
       latency_ms: 150,
+      content: "Expanding allowlist via `update_plan` to include `src/normalize.js` and re-verifying.",
     });
 
     const updatedPlan = `# Plan (Updated by L2)\n\n## allowlist\n- src/math.js\n- src/normalize.js\n\n## cited_files_and_symbols\n- src/math.js: add, normalize\n- src/normalize.js: normalize\n- tests/test_math.js: add\n\n## milestones_or_steps\n1. Fix \`normalize(value)\` in \`src/normalize.js\` to return \`Number(value)\`.\n2. Keep \`add(a, b)\` in \`src/math.js\` summing normalized inputs.\n3. Verify with \`node tests/test_math.js\` (exit code 0).\n\n## acceptance_command\nnode tests/test_math.js\n`;
 
-    const upd = this.runtime.updatePlan("L2", {
+    const upd = await this.runtime.updatePlan("L2", {
       content: updatedPlan,
       citations: ["src/normalize.js:normalize", "src/math.js:add"],
     });
-    this.emit("intent", "tool_call", { tool: "update_plan", ok: upd.ok, bytes: updatedPlan.length });
+    this.emit("intent", "tool_call", {
+      tool: "update_plan",
+      ok: upd.ok,
+      bytes: updatedPlan.length,
+      plan_md: updatedPlan,
+    });
     this.planMd = updatedPlan;
 
     const verified = await this.runVerificationGate();
@@ -1086,7 +1616,12 @@ export class BrowserTrialBackend implements ThermalBackend {
 
     this.phase = "Executing";
     const rNorm = await this.runtime.readFile({ path: "src/normalize.js" });
-    this.emit("execution", "tool_call", { tool: "read_file", path: "src/normalize.js", ok: rNorm.ok });
+    this.emit("execution", "tool_call", {
+      tool: "read_file",
+      args: { path: "src/normalize.js" },
+      data: rNorm.data,
+      ok: rNorm.ok,
+    });
 
     const eNorm = await this.runtime.editFile("Executing", "L2", {
       path: "src/normalize.js",
@@ -1095,7 +1630,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     });
     this.emit("execution", eNorm.ok ? "tool_call" : "tool_blocked", {
       tool: "edit_file",
-      path: "src/normalize.js",
+      args: { path: "src/normalize.js" },
       ok: eNorm.ok,
       data: eNorm.data,
       error: eNorm.error,
@@ -1129,7 +1664,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   private async runLiveExecution(activeTier: "L1" | "L2"): Promise<void> {
-    const ep = activeTier === "L1" ? this.settings.l1 : this.settings.l2;
+    const ep = resolveRoleEndpoint(this.settings, activeTier === "L1" ? "l1" : "l2");
     const acceptance = this.prefilter?.acceptance_command || "node tests/test_math.js";
 
     const messages: ChatMessageParam[] = [
@@ -1141,16 +1676,26 @@ export class BrowserTrialBackend implements ThermalBackend {
           (this.escalation
             ? `\nPrevious L1 Escalation Report:\n${JSON.stringify(this.escalation, null, 2)}\n`
             : "") +
-          `\nRemember: call read_file before edit_file, and finish by running '${acceptance}' via run_cmd until exit_code is 0.`,
+          `\nRemember: call read_file before edit_file or write_file, and finish by running '${acceptance}' via run_cmd until exit_code is 0.`,
       },
     ];
 
     const tools = makeToolSchemas("Executing", activeTier);
     let lastVerifyExit = -1;
+    const maxIters = Math.max(4, this.settings.permissions.max_iterations || 24);
 
-    for (let iter = 0; iter < 10; iter++) {
-      this.statusMessage = `${activeTier} executing turn ${iter + 1} (${ep.model})...`;
-      const res = await callBrowserOpenAi(ep, messages, { tools, maxTokens: 1800 });
+    for (let iter = 0; iter < maxIters; iter++) {
+      if (this.stopFlag) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", { reason: "Stopped by user" });
+        return;
+      }
+      this.statusMessage = `${activeTier} executing turn ${iter + 1} (${ep.model})…`;
+      const res = await this.callModel(ep, messages, {
+        tools,
+        maxTokens: 1800,
+        streamKind: "execution",
+      });
       if (!res.ok) {
         this.phase = "Halted";
         this.emit("execution", "circuit_breaker_halt", {
@@ -1162,6 +1707,8 @@ export class BrowserTrialBackend implements ThermalBackend {
       this.emit("execution", "llm_turn", {
         purpose: "executing",
         model: ep.model,
+        content: res.content,
+        reasoning: res.reasoning,
         tokens_in: res.tokens_in,
         tokens_out: res.tokens_out,
         latency_ms: res.latency_ms,
@@ -1183,7 +1730,6 @@ export class BrowserTrialBackend implements ThermalBackend {
           });
           return;
         }
-        // Run acceptance command automatically before declaring done ("No Proof, No Done")
         const autoCheck = await this.runtime.runCmd("Executing", { command: acceptance });
         const code = Number(autoCheck.data?.exit_code ?? 1);
         this.emit("execution", "verification_result", {
@@ -1219,10 +1765,16 @@ export class BrowserTrialBackend implements ThermalBackend {
         let toolOut: { ok: boolean; data?: Record<string, unknown>; error?: string };
         if (name === "read_file") {
           toolOut = await this.runtime.readFile(args);
+        } else if (name === "list_dir") {
+          toolOut = this.runtime.listDir(args);
+        } else if (name === "glob") {
+          toolOut = this.runtime.glob(args);
         } else if (name === "search_repo") {
           toolOut = this.runtime.searchRepo(args);
         } else if (name === "edit_file") {
           toolOut = await this.runtime.editFile("Executing", activeTier, args);
+        } else if (name === "write_file") {
+          toolOut = await this.runtime.writeFile("Executing", activeTier, args);
         } else if (name === "run_cmd") {
           toolOut = await this.runtime.runCmd("Executing", args);
           if (toolOut.ok) {
@@ -1246,11 +1798,12 @@ export class BrowserTrialBackend implements ThermalBackend {
             return;
           }
         } else if (name === "update_plan") {
-          toolOut = this.runtime.updatePlan(activeTier, args);
+          toolOut = await this.runtime.updatePlan(activeTier, args);
           this.emit("intent", toolOut.ok ? "tool_call" : "tool_blocked", {
             tool: "update_plan",
             ok: toolOut.ok,
             error: toolOut.error,
+            plan_md: toolOut.ok ? String(args.content ?? "") : undefined,
           });
           if (toolOut.ok) {
             this.planMd = String(args.content ?? "");
@@ -1277,6 +1830,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           this.emit("execution", toolOut.ok ? "tool_call" : "tool_blocked", {
             tool: name,
             args,
+            data: toolOut.data,
             ok: toolOut.ok,
             error: toolOut.error,
           });
@@ -1291,25 +1845,32 @@ export class BrowserTrialBackend implements ThermalBackend {
 
     this.phase = "Halted";
     this.emit("execution", "circuit_breaker_halt", {
-      reason: `Max execution iterations (10) reached under ${activeTier}`,
+      reason: `Max execution iterations (${maxIters}) reached under ${activeTier}`,
     });
   }
 
   async rollback(): Promise<ApiReply> {
-    const ok = this.vfs.rollback();
+    await this.initPromise;
+    const ok = await this.vfs.rollbackAsync();
     if (!ok) {
-      return { ok: false, error: "No VFS snapshot available", state: this.snapshotState() };
+      return { ok: false, error: "No snapshot available", state: this.snapshotState() };
     }
     this.phase = "Idle";
     this.escalation = undefined;
     this.emit("execution", "git_rollback", {
       workspace: this.vfs.name,
+      disk_synced: this.vfs.isReadWriteDisk(),
       restored: true,
     });
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
   async getWorkspaceTree(path = ""): Promise<WorkspaceTreeReply> {
+    await this.initPromise;
+    if (!path && this.vfs.isDiskBacked()) {
+      await this.vfs.refreshFromDisk();
+    }
     const prefix = path.replace(/^\/+|\/+$/g, "");
     const entries = this.vfs.entries();
     const seenDirs = new Set<string>();
@@ -1344,14 +1905,16 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async getWorkspaceFile(path: string): Promise<WorkspaceFileReply> {
+    await this.initPromise;
     const content = this.vfs.read(path);
     if (content === null) {
-      return { ok: false, error: `File not found in VFS: ${path}` };
+      return { ok: false, error: `File not found in workspace: ${path}` };
     }
     return { ok: true, path, bytes: content.length, binary: false, truncated: false, content };
   }
 
   async getWorkspaceGit(): Promise<WorkspaceGitReply> {
+    await this.initPromise;
     const statusLines = this.vfs
       .entries()
       .filter((e) => e.modified)
@@ -1365,64 +1928,101 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply> {
+    await this.initPromise;
     if (doc === "proposal") {
       this.proposalMd = content;
-      this.vfs.write("proposal.md", content);
+      await this.vfs.writeAndSync("proposal.md", content);
     } else {
       this.planMd = content;
-      this.vfs.write("plan.md", content);
+      await this.vfs.writeAndSync("plan.md", content);
     }
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
   async listSessions(): Promise<SessionsReply> {
-    const sum: SessionSummary = {
-      id: this.runId,
-      title: this.vfs.name.replace(/^vfs:\/\//, ""),
-      workspace_path: this.vfs.name,
-      updated_at: new Date().toISOString(),
-      phase: this.phase,
-      tier: this.tier,
-      message_count: this.intentMessages.length,
-      event_count: this.events.length,
-    };
-    return { ok: true, active_session_id: this.runId, sessions: [sum] };
+    await this.initPromise;
+    const all = await this.store.listAll();
+    const sessions: SessionSummary[] = all.map((s) => ({
+      id: s.id,
+      title: s.title || s.id,
+      workspace_path: s.workspace_path || this.vfs.name,
+      updated_at: s.updated_at,
+      phase: s.phase || "Idle",
+      tier: s.tier || "L2",
+      message_count: s.intent_messages?.length ?? 0,
+      event_count: s.events?.length ?? 0,
+    }));
+    return { ok: true, active_session_id: this.runId, sessions };
   }
 
   async createSession(title?: string): Promise<ApiReply> {
-    this.runId = `trial-${Date.now()}`;
+    await this.initPromise;
+    this.runId = `web-${Date.now()}`;
+    this.title = title?.trim() || "New Session";
     this.phase = "Idle";
+    this.tier = this.settings.planner_tier;
     this.planMd = "";
+    this.proposalMd = this.vfs.read("proposal.md") ?? DEFAULT_TRIAL_PROPOSAL;
+    this.planRejections = 0;
     this.intentMessages = [];
     this.prefilter = undefined;
     this.intentAudit = undefined;
     this.escalation = undefined;
     this.events = [];
     this.seq = 0;
-    this.statusMessage = title ? `Session: ${title}` : "Ready in browser VFS";
+    this.statusMessage = "Ready";
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
-  async loadSession(_sessionId: string): Promise<SessionLoadReply> {
+  async loadSession(sessionId: string): Promise<SessionLoadReply> {
+    await this.initPromise;
+    const rec = await this.store.get(sessionId);
+    if (!rec) {
+      return { ok: false, error: `Session not found: ${sessionId}` };
+    }
+    this.applyPersistedSession(rec);
     return { ok: true, state: this.snapshotState(), events: [...this.events] };
   }
 
-  async renameSession(_sessionId: string, _title: string): Promise<{ ok: boolean; error?: string }> {
+  async renameSession(sessionId: string, title: string): Promise<{ ok: boolean; error?: string }> {
+    await this.initPromise;
+    const rec = await this.store.get(sessionId);
+    if (!rec) return { ok: false, error: `Session not found: ${sessionId}` };
+    rec.title = title.trim() || rec.title;
+    rec.updated_at = new Date().toISOString();
+    await this.store.put(rec);
+    if (sessionId === this.runId) {
+      this.title = rec.title;
+    }
     return { ok: true };
   }
 
-  async deleteSession(_sessionId: string): Promise<{ ok: boolean; error?: string }> {
-    await this.createSession();
+  async deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    await this.initPromise;
+    await this.store.remove(sessionId);
+    if (sessionId === this.runId) {
+      const remaining = await this.store.listAll();
+      if (remaining[0]) {
+        this.applyPersistedSession(remaining[0]);
+      } else {
+        await this.createSession();
+      }
+    }
     return { ok: true };
   }
 
   async stopRun(): Promise<ApiReply> {
+    this.stopFlag = true;
+    this.activeAbort?.abort();
+    this.webllm.interrupt();
     this.busy = false;
     this.statusMessage = "Stopped";
+    await this.persistCurrentSession();
     return { ok: true, state: this.snapshotState() };
   }
 
-  // Optional VFS inspection & export helpers for Web Trial UI
   async listFiles(): Promise<VirtualFileEntry[]> {
     return this.vfs.entries();
   }
@@ -1432,7 +2032,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   }
 
   async writeWorkspaceFile(path: string, content: string): Promise<void> {
-    this.vfs.write(path, content);
+    await this.vfs.writeAndSync(path, content);
   }
 
   async resetWorkspace(): Promise<SessionState> {
@@ -1445,13 +2045,15 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.escalation = undefined;
     this.events = [];
     this.seq = 0;
+    await this.persistCurrentSession();
     return this.snapshotState();
   }
 
   async exportWorkspaceZip(): Promise<{ filename: string; blob: Blob }> {
-    const slug = this.vfs.name.replace(/^vfs:\/\//, "").replace(/[^a-zA-Z0-9._-]+/g, "-") || "workspace";
+    const slug =
+      this.vfs.name.replace(/^(?:vfs|local):\/\//, "").replace(/[^a-zA-Z0-9._-]+/g, "-") || "workspace";
     return {
-      filename: `${slug}-thermal-trial.zip`,
+      filename: `${slug}-thermal.zip`,
       blob: buildZipBlob(this.vfs.snapshotAll()),
     };
   }

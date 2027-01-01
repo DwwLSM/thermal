@@ -1,5 +1,4 @@
 import type { ThermalBackend } from "./backend";
-import { BrowserTrialBackend } from "./trial/browser_backend";
 import type {
   ApiReply,
   ConfigReply,
@@ -219,9 +218,10 @@ export class HttpBackend implements ThermalBackend {
 
 export const ThermalApiClient = HttpBackend;
 
-export function createBackend(): ThermalBackend {
+export async function createBackend(): Promise<ThermalBackend> {
   if (import.meta.env.VITE_THERMAL_MODE === "trial") {
-    return new BrowserTrialBackend();
+    const { createWebWorkbenchBackend } = await import("./trial/web_bridge");
+    return createWebWorkbenchBackend();
   }
   return new HttpBackend("");
 }

@@ -22,6 +22,9 @@ export default defineConfig(({ mode }) => {
             },
           },
     },
+    worker: {
+      format: "es",
+    },
     build: {
       outDir,
       emptyOutDir: true,

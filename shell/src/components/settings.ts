@@ -1,9 +1,11 @@
 import { escapeHtml } from "../markdown";
 import type {
   ConfigTestReply,
+  LocalEngineStatus,
   MaskedProviderProfile,
   MaskedUserConfig,
   PermissionsConfig,
+  WebGpuStatus,
   WorkspaceInfo,
 } from "../types";
 
@@ -163,21 +165,51 @@ export function renderSettingsModal(params: {
   testing: boolean;
   saving: boolean;
   isTrial: boolean;
+  webGpuStatus?: WebGpuStatus | null;
+  localEngineStatus?: LocalEngineStatus | null;
+  localEngineUrlDraft?: string;
+  localEngineConnecting?: boolean;
 }): string {
   if (!params.open) return "";
-  const { tab, draft, config, workspace, testResult, testing, saving, isTrial } = params;
+  const {
+    tab,
+    draft,
+    config,
+    workspace,
+    testResult,
+    testing,
+    saving,
+    isTrial,
+    webGpuStatus,
+    localEngineStatus,
+    localEngineUrlDraft,
+    localEngineConnecting,
+  } = params;
   const activeProv =
     draft.providers.find((p) => p.id === draft.selectedProviderId) ?? draft.providers[0];
 
   let bodyHtml = "";
   if (tab === "models") {
     const providerPills = draft.providers
-      .map(
-        (p) =>
+      .map((p) => {
+        const isGpu = p.preset === "webgpu";
+        const dotCls = isGpu
+          ? webGpuStatus?.state === "ready"
+            ? "success"
+            : webGpuStatus?.state === "loading"
+              ? "running"
+              : webGpuStatus?.supported
+                ? "warn"
+                : "error"
+          : p.has_api_key || p.preset === "ollama" || p.preset === "vllm"
+            ? "success"
+            : "";
+        return (
           `<button type="button" class="provider-pill ${p.id === activeProv?.id ? "active" : ""}" data-select-provider="${escapeHtml(p.id)}">` +
-          `<span class="phase-dot ${p.has_api_key || p.preset === "ollama" || p.preset === "vllm" ? "success" : ""}"></span>` +
+          `<span class="phase-dot ${dotCls}"></span>` +
           `${escapeHtml(p.name || p.id)}</button>`
-      )
+        );
+      })
       .join("");
 
     const presetOptions = PROVIDER_PRESETS.map(
@@ -199,21 +231,76 @@ export function renderSettingsModal(params: {
         ? `Saved (${activeProv.api_key_masked || "configured"})`
         : "Not set";
 
-    bodyHtml = `
-      <div class="field-group">
-        <div class="field-label">
-          <span>OpenAI-Compatible Providers</span>
-          <select class="tier-select" id="add-provider-preset">
-            <option value="">+ Add Provider Preset…</option>
-            ${presetOptions}
-          </select>
-        </div>
-        <div class="provider-pills">${providerPills}</div>
-      </div>
+    const isWebGpuActive = activeProv?.preset === "webgpu";
+    const gpuPct = Math.round((webGpuStatus?.progress ?? 0) * 100);
+    const gpuModelName = activeProv?.models[0] || "Qwen3.5-4B-q4f16_1-MLC";
 
-      ${
-        activeProv
-          ? `<div class="settings-card">
+    const providerCardHtml = !activeProv
+      ? ""
+      : isWebGpuActive
+        ? `<div class="settings-card">
+            <div class="field-row-2">
+              <div class="field-group">
+                <label class="field-label">Provider</label>
+                <input class="field-input" id="prov-name" value="${escapeHtml(activeProv.name)}" readonly />
+              </div>
+              <div class="field-group">
+                <label class="field-label">Built-in WebGPU Model (prebuiltAppConfig)</label>
+                <input class="field-input" id="prov-models" value="${escapeHtml(activeProv.models.join(", "))}" />
+              </div>
+            </div>
+
+            <div class="webgpu-box">
+              <div class="webgpu-box-head">
+                <span class="phase-dot ${
+                  webGpuStatus?.state === "ready"
+                    ? "success"
+                    : webGpuStatus?.state === "loading"
+                      ? "running"
+                      : webGpuStatus?.supported
+                        ? "warn"
+                        : "error"
+                }"></span>
+                <strong>${
+                  webGpuStatus?.state === "ready"
+                    ? "WebGPU Model Loaded & Ready"
+                    : webGpuStatus?.state === "loading"
+                      ? `Loading ${escapeHtml(gpuModelName)} (${gpuPct}%)`
+                      : webGpuStatus?.supported
+                        ? "WebGPU Detected · Ready to Load"
+                        : "WebGPU Unavailable"
+                }</strong>
+              </div>
+              <div class="webgpu-progress-text">${escapeHtml(
+                webGpuStatus?.progressText ||
+                  "Click below to download & compile Qwen3.5-4B (~2.4 GB cached in browser storage)."
+              )}</div>
+              ${
+                webGpuStatus?.state === "loading"
+                  ? `<div class="webgpu-progress-track"><div class="webgpu-progress-fill" style="width:${Math.max(3, gpuPct)}%"></div></div>`
+                  : ""
+              }
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+                ${
+                  webGpuStatus?.state === "ready"
+                    ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-webgpu-unload">Unload from GPU</button>`
+                    : `<button type="button" class="btn btn-primary btn-sm" id="btn-webgpu-load" ${
+                        webGpuStatus?.state === "loading" || webGpuStatus?.supported === false
+                          ? "disabled"
+                          : ""
+                      }>${
+                        webGpuStatus?.state === "loading"
+                          ? `Loading… ${gpuPct}%`
+                          : `Load ${escapeHtml(gpuModelName.split("-")[0] || "Qwen3.5-4B")} (WebGPU, ~2.4 GB cached locally)`
+                      }</button>`
+                }
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-apply-all-roles">
+                  Use for All Roles
+                </button>
+              </div>
+            </div>
+          </div>`
+        : `<div class="settings-card">
               <div class="field-row-2">
                 <div class="field-group">
                   <label class="field-label">Provider Name</label>
@@ -274,7 +361,7 @@ export function renderSettingsModal(params: {
                   </button>
                 </div>
                 ${
-                  draft.providers.length > 1
+                  draft.providers.length > 1 && activeProv.preset !== "webgpu"
                     ? `<button type="button" class="btn btn-danger btn-sm" id="btn-remove-provider">Remove</button>`
                     : ""
                 }
@@ -289,9 +376,21 @@ export function renderSettingsModal(params: {
                     }</div>`
                   : ""
               }
-            </div>`
-          : ""
-      }
+            </div>`;
+
+    bodyHtml = `
+      <div class="field-group">
+        <div class="field-label">
+          <span>Model Providers${isTrial ? " (Built-in WebGPU + External APIs)" : ""}</span>
+          <select class="tier-select" id="add-provider-preset">
+            <option value="">+ Add Provider Preset…</option>
+            ${presetOptions}
+          </select>
+        </div>
+        <div class="provider-pills">${providerPills}</div>
+      </div>
+
+      ${providerCardHtml}
 
       <div class="settings-card">
         <div class="section-label">Active Tier &amp; Role Assignments</div>
@@ -374,23 +473,52 @@ export function renderSettingsModal(params: {
 
     bodyHtml = `
       <div class="settings-card">
-        <div class="section-label">Active Local Workspace</div>
+        <div class="section-label">${isTrial && !localEngineStatus?.connected ? "Active Browser Workspace (Local Folder or Starter VFS)" : "Active Local Workspace"}</div>
         <div style="display:flex;gap:8px">
-          <input class="field-input" id="ws-path-input" value="${escapeHtml(draft.workspacePath)}" placeholder="C:/path/to/project" />
-          <button type="button" class="btn btn-ghost" id="btn-ws-browse">Browse…</button>
+          <input class="field-input" id="ws-path-input" value="${escapeHtml(draft.workspacePath)}" placeholder="${isTrial ? "vfs://starter-calc or click Open Local Folder…" : "C:/path/to/project"}" />
+          <button type="button" class="btn btn-ghost" id="btn-ws-browse">${isTrial && !localEngineStatus?.connected ? "Open Local Folder…" : "Browse…"}</button>
           <button type="button" class="btn btn-primary" id="btn-ws-apply">Open</button>
         </div>
+        ${
+          isTrial && !localEngineStatus?.connected
+            ? `<div style="font-size:12px;color:var(--text-muted)">In Chromium browsers, <strong>Open Local Folder</strong> grants direct read/write access (with snapshot rollback) to any local folder. Or switch back to <code>vfs://starter-calc</code> anytime.</div>`
+            : ""
+        }
         ${
           workspace
             ? `<div style="font-size:12px;color:var(--text-secondary);display:flex;gap:12px;flex-wrap:wrap">
                 <span>Exists: <strong>${workspace.exists ? "Yes" : "No"}</strong></span>
-                <span>Git Repo: <strong>${workspace.is_git_repo ? "Yes" : "No"}</strong></span>
-                ${workspace.branch ? `<span>Branch: <code>${escapeHtml(workspace.branch)}</code></span>` : ""}
+                <span>Snapshot/Git: <strong>${workspace.is_git_repo ? "Yes" : "No"}</strong></span>
+                ${workspace.branch ? `<span>Mode/Branch: <code>${escapeHtml(workspace.branch)}</code></span>` : ""}
                 <span>Status: <strong>${workspace.is_clean ? "Clean" : "Modified"}</strong></span>
               </div>`
             : ""
         }
       </div>
+
+      ${
+        isTrial
+          ? `<div class="settings-card">
+              <div class="section-label">Connect Local Engine (Native Shell &amp; Git)</div>
+              <div class="workflow-desc">Running local <code>thermal</code>? Connect this online workbench directly to your local <code>thermal-core</code> server to unlock native shell commands, real Git commits/rollbacks, and unrestricted local API routing.</div>
+              <div style="display:flex;gap:8px">
+                <input class="field-input" id="local-engine-url" value="${escapeHtml(localEngineUrlDraft ?? localEngineStatus?.url ?? "http://127.0.0.1:7788")}" placeholder="http://127.0.0.1:7788" ${localEngineStatus?.connected ? "disabled" : ""} />
+                ${
+                  localEngineStatus?.connected
+                    ? `<button type="button" class="btn btn-danger" id="btn-local-disconnect">Disconnect</button>`
+                    : `<button type="button" class="btn btn-emerald" id="btn-local-connect" ${localEngineConnecting ? "disabled" : ""}>${localEngineConnecting ? "Connecting…" : "Connect"}</button>`
+                }
+              </div>
+              ${
+                localEngineStatus?.connected
+                  ? `<div class="test-result ok">✓ Connected to local thermal-core (${escapeHtml(localEngineStatus.version || "local")}) at ${escapeHtml(localEngineStatus.url)}</div>`
+                  : localEngineStatus?.error
+                    ? `<div class="test-result err">✕ ${escapeHtml(localEngineStatus.error)}</div>`
+                    : ""
+              }
+            </div>`
+          : ""
+      }
 
       ${
         recents
