@@ -85,7 +85,10 @@ endif()
 # Core library
 add_library(thermal_core STATIC
     core/src/config.cpp
+    core/src/jsonl_log.cpp
+    core/src/openai_client.cpp
     core/src/sandbox.cpp
+    core/src/tools.cpp
 )
 
 target_include_directories(thermal_core PUBLIC
@@ -117,4 +120,16 @@ if(BUILD_TESTING)
     add_executable(test_type_state tests/test_type_state.cpp)
     target_link_libraries(test_type_state PRIVATE thermal_core thermal_warnings)
     add_test(NAME type_state_compile_and_runtime COMMAND test_type_state)
+
+    add_executable(test_openai_compat tests/test_openai_compat.cpp)
+    target_link_libraries(test_openai_compat PRIVATE thermal_core thermal_warnings)
+    add_test(NAME openai_compat COMMAND test_openai_compat)
+
+    add_executable(test_jsonl_log tests/test_jsonl_log.cpp)
+    target_link_libraries(test_jsonl_log PRIVATE thermal_core thermal_warnings)
+    add_test(NAME jsonl_log COMMAND test_jsonl_log)
+
+    add_executable(test_tool_gates tests/test_tool_gates.cpp)
+    target_link_libraries(test_tool_gates PRIVATE thermal_core thermal_warnings)
+    add_test(NAME tool_gates COMMAND test_tool_gates)
 endif()
