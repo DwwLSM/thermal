@@ -69,6 +69,7 @@ jobs:
 
       # ---- Windows x64 (MSYS2 UCRT64 + OpenSSL 3) ----
       - name: Setup MSYS2 UCRT64 toolchain (Windows)
+        id: msys2
         if: matrix.target == 'windows-x64'
         uses: msys2/setup-msys2@v2
         with:
@@ -96,7 +97,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          $msysBin = 'C:\msys64\ucrt64\bin'
+          $msysBin = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          $stripExe = Join-Path $msysBin 'strip.exe'
+          $objdumpExe = Join-Path $msysBin 'objdump.exe'
+          if (-not (Test-Path $stripExe)) { throw "strip.exe not found at $stripExe" }
+          if (-not (Test-Path $objdumpExe)) { throw "objdump.exe not found at $objdumpExe" }
+          Write-Host "Resolved MSYS2 UCRT64 bin: $msysBin"
+
           $stage = Join-Path $PWD 'stage'
           $dist = Join-Path $PWD 'dist'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -104,7 +111,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage, $dist | Out-Null
 
           Copy-Item 'build\thermal.exe' (Join-Path $stage 'thermal.exe')
-          & (Join-Path $msysBin 'strip.exe') --strip-unneeded (Join-Path $stage 'thermal.exe')
+          & $stripExe --strip-unneeded (Join-Path $stage 'thermal.exe')
           if ($LASTEXITCODE -ne 0) { throw 'strip.exe failed' }
 
           # Recursively collect all non-system runtime DLLs from MSYS2 UCRT64
@@ -113,7 +120,7 @@ jobs:
           $queue.Enqueue((Join-Path $stage 'thermal.exe'))
           while ($queue.Count -gt 0) {
             $cur = $queue.Dequeue()
-            $out = & (Join-Path $msysBin 'objdump.exe') -p $cur
+            $out = & $objdumpExe -p $cur
             if ($LASTEXITCODE -ne 0) { throw "objdump failed on $cur" }
             foreach ($line in $out) {
               if ($line -match 'DLL Name:\s+(\S+\.dll)') {
