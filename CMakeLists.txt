@@ -84,9 +84,14 @@ endif()
 
 # Core library
 add_library(thermal_core STATIC
+    core/src/circuit_breaker.cpp
     core/src/config.cpp
+    core/src/git_manager.cpp
+    core/src/harness.cpp
+    core/src/intent_audit.cpp
     core/src/jsonl_log.cpp
     core/src/openai_client.cpp
+    core/src/prefilter.cpp
     core/src/sandbox.cpp
     core/src/tools.cpp
 )
@@ -132,4 +137,20 @@ if(BUILD_TESTING)
     add_executable(test_tool_gates tests/test_tool_gates.cpp)
     target_link_libraries(test_tool_gates PRIVATE thermal_core thermal_warnings)
     add_test(NAME tool_gates COMMAND test_tool_gates)
+
+    add_executable(test_prefilter tests/test_prefilter.cpp)
+    target_link_libraries(test_prefilter PRIVATE thermal_core thermal_warnings)
+    add_test(NAME prefilter COMMAND test_prefilter)
+
+    add_executable(test_circuit_breaker tests/test_circuit_breaker.cpp)
+    target_link_libraries(test_circuit_breaker PRIVATE thermal_core thermal_warnings)
+    add_test(NAME circuit_breaker COMMAND test_circuit_breaker)
+
+    add_executable(test_git_rollback tests/test_git_rollback.cpp)
+    target_link_libraries(test_git_rollback PRIVATE thermal_core thermal_warnings)
+    add_test(NAME git_rollback COMMAND test_git_rollback)
+
+    add_executable(test_headless_e2e tests/test_headless_e2e.cpp)
+    target_link_libraries(test_headless_e2e PRIVATE thermal_core thermal_warnings)
+    add_test(NAME headless_e2e COMMAND test_headless_e2e)
 endif()
