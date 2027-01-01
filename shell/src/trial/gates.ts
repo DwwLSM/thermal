@@ -1,0 +1,471 @@
+import type { EscalationReport, IntentAuditState, PreFilterState } from "../types";
+import { normalizeVfsPath, VirtualWorkspace } from "./vfs";
+import { runBrowserCommand } from "./worker_runner";
+
+export interface ToolResult {
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface FileObservation {
+  sha256: string;
+  exists: boolean;
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  // Deterministic fallback hash only if WebCrypto is unavailable on insecure origins
+  let h1 = 0xdeadbeef ^ bytes.length;
+  let h2 = 0x41c6ce57 ^ bytes.length;
+  for (let i = 0; i < bytes.length; i++) {
+    const ch = bytes[i] ?? 0;
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  return (
+    ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")).repeat(4)
+  );
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parsePlanSections(planMd: string): Map<string, string[]> {
+  const sections = new Map<string, string[]>();
+  let current: string | null = null;
+  for (const rawLine of planMd.split(/\r?\n/)) {
+    const heading = rawLine.match(/^##\s+([A-Za-z0-9_\-]+)/);
+    const headingName = heading?.[1];
+    if (headingName) {
+      current = headingName.trim().toLowerCase();
+      if (!sections.has(current)) sections.set(current, []);
+      continue;
+    }
+    if (current) {
+      sections.get(current)!.push(rawLine);
+    }
+  }
+  return sections;
+}
+
+function stripBulletAndTicks(line: string): string {
+  return line
+    .trim()
+    .replace(/^[-*+]\s+/, "")
+    .replace(/^\d+\.\s+/, "")
+    .replace(/^`|`$/g, "")
+    .trim();
+}
+
+export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFilterState {
+  const errors: string[] = [];
+  const allowlist: string[] = [];
+  let acceptanceCommand = "";
+
+  const sections = parsePlanSections(planMd);
+  const required = [
+    "allowlist",
+    "cited_files_and_symbols",
+    "milestones_or_steps",
+    "acceptance_command",
+  ];
+  for (const key of required) {
+    if (!sections.has(key)) {
+      errors.push(`Missing required section: ## ${key}`);
+    }
+  }
+
+  // 1. Validate allowlist
+  const allowLines = sections.get("allowlist") ?? [];
+  for (const raw of allowLines) {
+    const item = stripBulletAndTicks(raw);
+    if (!item) continue;
+    const pathToken = (item.split(/\s+/)[0] ?? "").replace(/^`|`$/g, "");
+    const norm = normalizeVfsPath(pathToken);
+    if (!norm) {
+      errors.push(`Invalid or out-of-workspace allowlist path: ${pathToken}`);
+      continue;
+    }
+    if (norm === "proposal.md") {
+      errors.push("Allowlist cannot include proposal.md (Intent is write-protected)");
+      continue;
+    }
+    if (norm === "plan.md") {
+      errors.push("Allowlist cannot include plan.md (use update_plan under L2)");
+      continue;
+    }
+    allowlist.push(norm);
+  }
+  if (allowlist.length === 0) {
+    errors.push("## allowlist must list at least one in-workspace file path");
+  }
+
+  // 2. Validate cited_files_and_symbols (disk/VFS existence + \b<symbol>\b check)
+  const citedLines = sections.get("cited_files_and_symbols") ?? [];
+  let citedCount = 0;
+  for (const raw of citedLines) {
+    const item = stripBulletAndTicks(raw);
+    if (!item) continue;
+    citedCount += 1;
+
+    const isNew = /\(new\)|\bnew\b/i.test(item);
+    const cleaned = item.replace(/\(new\)/gi, "").trim();
+    const colonIdx = cleaned.indexOf(":");
+    const filePart = (colonIdx >= 0 ? cleaned.slice(0, colonIdx) : (cleaned.split(/\s+/)[0] ?? ""))
+      .replace(/^`|`$/g, "")
+      .trim();
+    const symbolPart = colonIdx >= 0 ? cleaned.slice(colonIdx + 1).trim() : "";
+
+    const norm = normalizeVfsPath(filePart);
+    if (!norm) {
+      errors.push(`Invalid cited file path: ${filePart}`);
+      continue;
+    }
+    if (isNew) continue;
+
+    const content = vfs.read(norm);
+    if (content === null) {
+      errors.push(`Cited file does not exist in workspace: ${norm}`);
+      continue;
+    }
+
+    if (symbolPart) {
+      const symbols = symbolPart
+        .split(/[,;\s]+/)
+        .map((s) => s.replace(/^`|`$/g, "").replace(/\(\)$/, "").trim())
+        .filter((s) => /^[A-Za-z_$][\w$]*$/.test(s));
+      for (const sym of symbols) {
+        const re = new RegExp(`\\b${escapeRegExp(sym)}\\b`);
+        if (!re.test(content)) {
+          errors.push(`Cited symbol '${sym}' not found in ${norm}`);
+        }
+      }
+    }
+  }
+  if (citedCount === 0) {
+    errors.push("## cited_files_and_symbols must cite at least one file/symbol");
+  }
+
+  // 3. Validate milestones_or_steps
+  const stepLines = (sections.get("milestones_or_steps") ?? []).filter((l) => l.trim().length > 0);
+  if (stepLines.length === 0) {
+    errors.push("## milestones_or_steps cannot be empty");
+  }
+
+  // 4. Validate acceptance_command
+  const accLines = (sections.get("acceptance_command") ?? [])
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("```"));
+  const firstAcc = accLines[0];
+  if (firstAcc) {
+    acceptanceCommand = stripBulletAndTicks(firstAcc);
+  }
+  if (!acceptanceCommand) {
+    errors.push("## acceptance_command must specify a runnable verification command");
+  }
+
+  return {
+    passed: errors.length === 0,
+    errors,
+    allowlist,
+    acceptance_command: acceptanceCommand,
+  };
+}
+
+export function runStage2DeterministicAudit(proposalMd: string, planMd: string): IntentAuditState {
+  const violations: string[] = [];
+  const lowerProposal = proposalMd.toLowerCase();
+  const lowerPlan = planMd.toLowerCase();
+
+  if (lowerPlan.includes("modify proposal.md") || lowerPlan.includes("edit proposal.md")) {
+    violations.push("Plan attempts to modify protected proposal.md");
+  }
+  if (
+    lowerProposal.includes("do not modify `proposal.md`") &&
+    /^-\s+`?proposal\.md`?/m.test(planMd)
+  ) {
+    violations.push("Plan violates Non-Goal prohibiting proposal.md edits");
+  }
+
+  return {
+    approved: violations.length === 0,
+    summary:
+      violations.length === 0
+        ? "Plan aligns with proposal.md objective, invariants, and Non-Goals."
+        : `Rejected: ${violations.join("; ")}`,
+    violations,
+  };
+}
+
+export const PLANNING_CMD_ALLOWLIST = ["git status", "git diff", "ls", "check"];
+export const EXECUTING_CMD_ALLOWLIST = [
+  "node",
+  "npm test",
+  "test",
+  "check",
+  "git status",
+  "git diff",
+  "ls",
+];
+
+export class BrowserToolRuntime {
+  private readonly vfs: VirtualWorkspace;
+  private readonly observations = new Map<string, FileObservation>();
+  private allowlist = new Set<string>();
+
+  constructor(vfs: VirtualWorkspace) {
+    this.vfs = vfs;
+  }
+
+  clearRunState(): void {
+    this.observations.clear();
+    this.allowlist.clear();
+  }
+
+  setApprovedAllowlist(paths: string[]): void {
+    this.allowlist.clear();
+    for (const p of paths) {
+      const norm = normalizeVfsPath(p);
+      if (norm) this.allowlist.add(norm);
+    }
+  }
+
+  async readFile(args: Record<string, unknown>): Promise<ToolResult> {
+    const rawPath = typeof args.path === "string" ? args.path : "";
+    const norm = normalizeVfsPath(rawPath);
+    if (!norm) {
+      return { ok: false, error: `Path escapes workspace or is invalid: ${rawPath}` };
+    }
+    const content = this.vfs.read(norm);
+    if (content === null) {
+      this.observations.set(norm, { sha256: "", exists: false });
+      return {
+        ok: true,
+        data: { path: norm, exists: false, content: "", sha256: "" },
+      };
+    }
+    const hash = await sha256Hex(content);
+    this.observations.set(norm, { sha256: hash, exists: true });
+    return {
+      ok: true,
+      data: { path: norm, exists: true, content, sha256: hash, bytes: content.length },
+    };
+  }
+
+  searchRepo(args: Record<string, unknown>): ToolResult {
+    const query = typeof args.query === "string" ? args.query : "";
+    if (!query) return { ok: false, error: "search_repo requires non-empty 'query'" };
+    const scopeRaw = typeof args.path === "string" ? args.path : "";
+    let scopePrefix = "";
+    if (scopeRaw) {
+      const norm = normalizeVfsPath(scopeRaw);
+      if (!norm) return { ok: false, error: `Invalid search path: ${scopeRaw}` };
+      scopePrefix = norm;
+    }
+    const matches: { path: string; line: number; text: string }[] = [];
+    const MAX_MATCHES = 40;
+    for (const entry of this.vfs.entries()) {
+      if (scopePrefix && entry.path !== scopePrefix && !entry.path.startsWith(`${scopePrefix}/`)) {
+        continue;
+      }
+      const text = this.vfs.read(entry.path) ?? "";
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        if (line.includes(query)) {
+          matches.push({ path: entry.path, line: i + 1, text: line.slice(0, 160) });
+          if (matches.length >= MAX_MATCHES) break;
+        }
+      }
+      if (matches.length >= MAX_MATCHES) break;
+    }
+    return {
+      ok: true,
+      data: { query, count: matches.length, matches },
+    };
+  }
+
+  draftPlan(phase: string, args: Record<string, unknown>): ToolResult {
+    if (phase !== "Planning") {
+      return { ok: false, error: `draft_plan is only allowed in Planning phase (current: ${phase})` };
+    }
+    const content = typeof args.content === "string" ? args.content : "";
+    if (!content.trim()) {
+      return { ok: false, error: "draft_plan requires non-empty 'content'" };
+    }
+    this.vfs.write("plan.md", content);
+    return {
+      ok: true,
+      data: { path: "plan.md", bytes: content.length },
+    };
+  }
+
+  async editFile(
+    phase: string,
+    tier: "L1" | "L2",
+    args: Record<string, unknown>
+  ): Promise<ToolResult> {
+    if (phase !== "Executing") {
+      return {
+        ok: false,
+        error: `edit_file is physically blocked outside Executing phase (current: ${phase})`,
+      };
+    }
+
+    const rawPath = typeof args.path === "string" ? args.path : "";
+    const norm = normalizeVfsPath(rawPath);
+    if (!norm) {
+      return { ok: false, error: `Workspace escape rejected: ${rawPath}` };
+    }
+    if (norm === "proposal.md") {
+      return { ok: false, error: "Write rejected: proposal.md is Intent-protected and immutable." };
+    }
+    if (norm === "plan.md" && tier === "L1") {
+      return {
+        ok: false,
+        error: "Tier L1 cannot modify plan.md during Executing. Call escalate instead.",
+      };
+    }
+    if (norm === "plan.md" && tier === "L2") {
+      return {
+        ok: false,
+        error: "Use update_plan (not edit_file) to update plan.md so re-verification runs.",
+      };
+    }
+    if (!this.allowlist.has(norm)) {
+      return {
+        ok: false,
+        error: `Diff-path allowlist gate blocked edit to '${norm}'. Approved allowlist: [${[...this.allowlist].join(", ")}]`,
+      };
+    }
+
+    const obs = this.observations.get(norm);
+    if (!obs) {
+      return {
+        ok: false,
+        error: `Read-before-edit gate blocked edit to '${norm}': call read_file first.`,
+      };
+    }
+
+    const current = this.vfs.read(norm);
+    if (obs.exists) {
+      if (current === null) {
+        return { ok: false, error: `Read-before-edit hash mismatch: '${norm}' was deleted.` };
+      }
+      const currentHash = await sha256Hex(current);
+      if (currentHash !== obs.sha256) {
+        return {
+          ok: false,
+          error: `Read-before-edit hash mismatch for '${norm}': re-read file before editing.`,
+        };
+      }
+    } else if (current !== null) {
+      return {
+        ok: false,
+        error: `Read-before-edit mismatch: '${norm}' was observed absent but now exists.`,
+      };
+    }
+
+    let nextContent: string;
+    if (typeof args.old_text === "string" && typeof args.new_text === "string") {
+      if (current === null) {
+        return { ok: false, error: `Cannot apply old_text replacement on non-existent file '${norm}'` };
+      }
+      if (!current.includes(args.old_text)) {
+        return { ok: false, error: `old_text not found in '${norm}'` };
+      }
+      nextContent = current.replace(args.old_text, args.new_text);
+    } else if (typeof args.content === "string") {
+      nextContent = args.content;
+    } else {
+      return {
+        ok: false,
+        error: "edit_file requires either { old_text, new_text } or { content }",
+      };
+    }
+
+    const wasCreated = !obs.exists;
+    this.vfs.write(norm, nextContent);
+    const newHash = await sha256Hex(nextContent);
+    this.observations.set(norm, { sha256: newHash, exists: true });
+
+    return {
+      ok: true,
+      data: { path: norm, created: wasCreated, bytes: nextContent.length, sha256: newHash },
+    };
+  }
+
+  async runCmd(phase: string, args: Record<string, unknown>): Promise<ToolResult> {
+    const command = typeof args.command === "string" ? args.command : "";
+    if (!command.trim()) {
+      return { ok: false, error: "run_cmd requires non-empty 'command'" };
+    }
+    const allowlist = phase === "Planning" ? PLANNING_CMD_ALLOWLIST : EXECUTING_CMD_ALLOWLIST;
+    const res = await runBrowserCommand(command, allowlist, this.vfs, 4000, 8192);
+    if (!res.allowed) {
+      return { ok: false, error: res.rejection_reason ?? "Command rejected" };
+    }
+    return {
+      ok: true,
+      data: {
+        command,
+        exit_code: res.exit_code,
+        timed_out: res.timed_out,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        duration_ms: res.duration_ms,
+      },
+    };
+  }
+
+  escalate(tier: "L1" | "L2", args: Record<string, unknown>): {
+    result: ToolResult;
+    report?: EscalationReport;
+  } {
+    if (tier !== "L1") {
+      return {
+        result: { ok: false, error: "escalate is only used by L1 to request L2 elevation" },
+      };
+    }
+    const facts = Array.isArray(args.observed_facts)
+      ? args.observed_facts.map((x) => String(x))
+      : [];
+    const conflict = typeof args.conflict_point === "string" ? args.conflict_point : "Premise mismatch";
+    const blocker = typeof args.blocker === "string" ? args.blocker : "Blocked by L1 allowlist";
+    const report: EscalationReport = {
+      observed_facts: facts,
+      conflict_point: conflict,
+      blocker,
+    };
+    return {
+      result: { ok: true, data: report as unknown as Record<string, unknown> },
+      report,
+    };
+  }
+
+  updatePlan(tier: "L1" | "L2", args: Record<string, unknown>): ToolResult {
+    if (tier !== "L2") {
+      return {
+        ok: false,
+        error: "Tier L1 physically cannot invoke update_plan. Escalate to L2 first.",
+      };
+    }
+    const content = typeof args.content === "string" ? args.content : "";
+    if (!content.trim()) {
+      return { ok: false, error: "update_plan requires non-empty 'content'" };
+    }
+    this.vfs.write("plan.md", content);
+    return {
+      ok: true,
+      data: { path: "plan.md", bytes: content.length, resets_to: "PreFilterCheck" },
+    };
+  }
+}

@@ -1,0 +1,1338 @@
+import type { ThermalBackend, VirtualFileEntry } from "../backend";
+import type {
+  ApiReply,
+  ConfigReply,
+  ConfigTestReply,
+  EscalationReport,
+  EventRecord,
+  IntentAuditState,
+  IntentChatMessage,
+  PreFilterState,
+  RunTelemetry,
+  SessionState,
+  StreamKind,
+  WorkspaceInfo,
+  WorkspaceReply,
+} from "../types";
+import {
+  BrowserToolRuntime,
+  runStage1PreFilter,
+  runStage2DeterministicAudit,
+} from "./gates";
+import {
+  BrowserTrialSettings,
+  callBrowserOpenAi,
+  ChatMessageParam,
+  loadTrialSettings,
+  saveTrialSettings,
+  StoredEndpoint,
+  testBrowserEndpoint,
+  toMaskedUserConfig,
+} from "./openai_browser";
+import {
+  DEFAULT_TRIAL_PROPOSAL,
+  pickLocalDirectoryIntoVfs,
+  VirtualWorkspace,
+} from "./vfs";
+import { buildZipBlob } from "./zip";
+
+const L1_SYSTEM_PROMPT = [
+  "1. Execute only the approved plan.md within the listed file allowlist.",
+  "2. Call read_file before every edit_file. Never guess file contents.",
+  "3. Cite observed file paths and command outputs; treat unobserved facts as unverified.",
+  "4. Never modify plan.md or proposal.md during execution or expand scope.",
+  "5. On any premise conflict, blocker, or forced workaround, stop immediately and call escalate.",
+  "6. Report completion only after run_cmd on the acceptance command exits with code 0.",
+].join("\n");
+
+const L2_SYSTEM_PROMPT = [
+  "1. Operate strictly within proposal.md invariants and Non-Goals.",
+  "2. In Planning, inspect the workspace via read_file/search_repo and call draft_plan with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command.",
+  "3. In Executing, follow plan.md and call read_file before edit_file.",
+  "4. If a premise conflict appears, diagnose root cause from observed files and call update_plan before editing newly needed files.",
+  "5. Report completion only with exit code 0 evidence from run_cmd.",
+].join("\n");
+
+const INTENT_SYSTEM_PROMPT =
+  "You are the Intent collaborator for Thermal (UpwardOps). Help the user clarify objectives, invariants, and Non-Goals for their workspace. When asked to generate or update proposal.md, output a complete markdown document inside a ```markdown ... ``` fenced block starting with '# Proposal' containing '## Objective', '## Invariants', and '## Non-Goals'.";
+
+function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Record<string, unknown>[] {
+  const readFile = {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read a file inside the virtual workspace and record its SHA-256 hash.",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+    },
+  };
+  const searchRepo = {
+    type: "function",
+    function: {
+      name: "search_repo",
+      description: "Search text across files in the virtual workspace.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          path: { type: "string" },
+        },
+        required: ["query"],
+      },
+    },
+  };
+  const runCmd = {
+    type: "function",
+    function: {
+      name: "run_cmd",
+      description:
+        "Run an allowlisted command in the sandboxed browser runner (e.g. 'node tests/test_math.js', 'npm test', 'check', 'ls', 'git status').",
+      parameters: {
+        type: "object",
+        properties: { command: { type: "string" } },
+        required: ["command"],
+      },
+    },
+  };
+
+  if (phase === "Planning") {
+    return [
+      readFile,
+      searchRepo,
+      runCmd,
+      {
+        type: "function",
+        function: {
+          name: "draft_plan",
+          description:
+            "Write plan.md with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command.",
+          parameters: {
+            type: "object",
+            properties: { content: { type: "string" } },
+            required: ["content"],
+          },
+        },
+      },
+    ];
+  }
+
+  const editFile = {
+    type: "function",
+    function: {
+      name: "edit_file",
+      description:
+        "Edit an allowlisted file after calling read_file. Provide { path, old_text, new_text } or { path, content }.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          old_text: { type: "string" },
+          new_text: { type: "string" },
+          content: { type: "string" },
+        },
+        required: ["path"],
+      },
+    },
+  };
+
+  if (tier === "L1") {
+    // Physically omit update_plan for L1
+    return [
+      readFile,
+      searchRepo,
+      editFile,
+      runCmd,
+      {
+        type: "function",
+        function: {
+          name: "escalate",
+          description: "Stop L1 mutations and escalate a premise conflict or allowlist blocker to L2.",
+          parameters: {
+            type: "object",
+            properties: {
+              observed_facts: { type: "array", items: { type: "string" } },
+              conflict_point: { type: "string" },
+              blocker: { type: "string" },
+            },
+            required: ["observed_facts", "conflict_point", "blocker"],
+          },
+        },
+      },
+    ];
+  }
+
+  return [
+    readFile,
+    searchRepo,
+    editFile,
+    runCmd,
+    {
+      type: "function",
+      function: {
+        name: "update_plan",
+        description:
+          "Update plan.md with grounded file/symbol citations and expanded allowlist; automatically re-runs PreFilter + Intent Audit.",
+        parameters: {
+          type: "object",
+          properties: {
+            content: { type: "string" },
+            citations: { type: "array", items: { type: "string" } },
+          },
+          required: ["content"],
+        },
+      },
+    },
+  ];
+}
+
+function extractProposalMarkdown(text: string): string | null {
+  const fenced = text.match(/```(?:markdown|md)?\s*\n([\s\S]*?)\n```/i);
+  const block = fenced?.[1];
+  if (block && block.includes("#")) {
+    return block.trim() + "\n";
+  }
+  const headingIdx = text.indexOf("# Proposal");
+  if (headingIdx >= 0) {
+    return text.slice(headingIdx).trim() + "\n";
+  }
+  return null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => window.setTimeout(r, ms));
+}
+
+export class BrowserTrialBackend implements ThermalBackend {
+  readonly mode = "trial" as const;
+
+  private settings: BrowserTrialSettings;
+  private readonly vfs: VirtualWorkspace;
+  private readonly runtime: BrowserToolRuntime;
+  private recentWorkspaces: string[];
+
+  private runId = "trial-idle";
+  private phase = "Idle";
+  private tier: "L1" | "L2" = "L2";
+  private busy = false;
+  private statusMessage = "Ready in browser VFS";
+  private proposalMd = DEFAULT_TRIAL_PROPOSAL;
+  private planMd = "";
+  private planRejections = 0;
+  private conflictDemo = false;
+  private intentMessages: IntentChatMessage[] = [];
+  private prefilter?: PreFilterState;
+  private intentAudit?: IntentAuditState;
+  private escalation?: EscalationReport;
+
+  private events: EventRecord[] = [];
+  private seq = 0;
+  private onEventCb: ((ev: EventRecord) => void) | null = null;
+  private onConnCb: ((connected: boolean) => void) | null = null;
+
+  constructor() {
+    this.settings = loadTrialSettings();
+    this.vfs = new VirtualWorkspace("vfs://starter-calc", false);
+    this.runtime = new BrowserToolRuntime(this.vfs);
+    this.recentWorkspaces = ["vfs://starter-calc"];
+  }
+
+  private workspaceInfo(): WorkspaceInfo {
+    return {
+      path: this.vfs.name,
+      exists: true,
+      is_git_repo: true, // Virtual snapshot/rollback enabled in browser VFS
+      is_clean: this.vfs.isClean(),
+      branch: "vfs-snapshot",
+    };
+  }
+
+  private deriveTelemetry(): RunTelemetry {
+    let tokensIn = 0;
+    let tokensOut = 0;
+    let iterations = 0;
+    let rejections = 0;
+    let escalations = 0;
+    let haltReason = "";
+    let exitCode = -1;
+    let totalLatency = 0;
+    let latestTier: string = this.tier;
+    let finalPhase: string = this.phase;
+
+    for (const ev of this.events) {
+      if (ev.tier) latestTier = ev.tier;
+      if (ev.phase) finalPhase = ev.phase;
+      if (ev.type === "llm_turn") {
+        iterations += 1;
+        tokensIn += Number(ev.payload.tokens_in ?? 0);
+        tokensOut += Number(ev.payload.tokens_out ?? 0);
+        totalLatency += Number(ev.payload.latency_ms ?? 0);
+      } else if (ev.type === "prefilter_rejected" || ev.type === "intent_audit_rejected") {
+        rejections += 1;
+      } else if (ev.type === "escalated") {
+        escalations += 1;
+      } else if (ev.type === "circuit_breaker_halt") {
+        haltReason = String(ev.payload.reason ?? "halted");
+      } else if (ev.type === "verification_result") {
+        exitCode = Number(ev.payload.exit_code ?? exitCode);
+        totalLatency += Number(ev.payload.duration_ms ?? 0);
+      } else if (ev.type === "run_finished") {
+        exitCode = Number(ev.payload.exit_code ?? exitCode);
+      }
+    }
+
+    return {
+      run_id: this.runId,
+      event_count: this.events.length,
+      tokens_in: tokensIn,
+      tokens_out: tokensOut,
+      iterations,
+      tier: latestTier,
+      rejections,
+      escalations,
+      halt_reason: haltReason,
+      exit_code: exitCode,
+      total_latency_ms: totalLatency,
+      final_phase: finalPhase,
+    };
+  }
+
+  private snapshotState(): SessionState {
+    return {
+      run_id: this.runId,
+      phase: this.phase,
+      tier: this.tier,
+      busy: this.busy,
+      status_message: this.statusMessage,
+      proposal_md: this.proposalMd,
+      plan_md: this.planMd,
+      diff_preview: this.vfs.unifiedDiff(),
+      jsonl_log_path: `memory://${this.runId}.jsonl`,
+      diff_artifact_path: `memory://${this.runId}.diff`,
+      plan_rejections: this.planRejections,
+      conflict_demo: this.conflictDemo,
+      mock_mode: this.settings.mock_mode,
+      can_rollback: this.vfs.canRollback(),
+      workspace: this.workspaceInfo(),
+      intent_messages: [...this.intentMessages],
+      telemetry: this.deriveTelemetry(),
+      prefilter: this.prefilter,
+      intent_audit: this.intentAudit,
+      escalation: this.escalation,
+    };
+  }
+
+  private emit(
+    stream: StreamKind,
+    type: string,
+    payload: Record<string, unknown>,
+    phaseOverride?: string,
+    tierOverride?: string
+  ): EventRecord {
+    const rec: EventRecord = {
+      seq: ++this.seq,
+      ts: new Date().toISOString(),
+      run_id: this.runId,
+      stream,
+      type,
+      phase: phaseOverride ?? this.phase,
+      tier: tierOverride ?? this.tier,
+      payload,
+    };
+    this.events.push(rec);
+    if (this.onEventCb) {
+      this.onEventCb(rec);
+    }
+    return rec;
+  }
+
+  connectEvents(
+    onEvent: (event: EventRecord) => void,
+    onConnectionChange: (connected: boolean) => void
+  ): void {
+    this.onEventCb = onEvent;
+    this.onConnCb = onConnectionChange;
+    onConnectionChange(true);
+    for (const ev of this.events) {
+      onEvent(ev);
+    }
+  }
+
+  disconnectEvents(): void {
+    this.onEventCb = null;
+    if (this.onConnCb) {
+      this.onConnCb(false);
+      this.onConnCb = null;
+    }
+  }
+
+  async getState(): Promise<SessionState | null> {
+    return this.snapshotState();
+  }
+
+  async getConfig(): Promise<ConfigReply> {
+    return {
+      ok: true,
+      config: toMaskedUserConfig(this.settings, this.vfs.name, this.recentWorkspaces),
+      workspace: this.workspaceInfo(),
+    };
+  }
+
+  private applyEndpointPatch(target: StoredEndpoint, payload: Record<string, unknown>): void {
+    if (typeof payload.base_url === "string" && payload.base_url.trim()) {
+      target.base_url = payload.base_url.trim();
+    }
+    if (payload.clear_api_key === true) {
+      target.api_key = "";
+    } else if (typeof payload.api_key === "string" && payload.api_key.trim()) {
+      target.api_key = payload.api_key.trim();
+    }
+    if (typeof payload.compat === "object" && payload.compat !== null) {
+      const c = payload.compat as Record<string, unknown>;
+      if (typeof c.supports_developer_role === "boolean") {
+        target.compat.supports_developer_role = c.supports_developer_role;
+      }
+      if (typeof c.max_tokens_field === "string" && c.max_tokens_field.trim()) {
+        target.compat.max_tokens_field = c.max_tokens_field.trim();
+      }
+      if (typeof c.thinking_format === "string") {
+        target.compat.thinking_format = c.thinking_format;
+      }
+    }
+  }
+
+  async saveConfig(payload: Record<string, unknown>): Promise<ConfigReply> {
+    this.applyEndpointPatch(this.settings.l1, payload);
+    this.applyEndpointPatch(this.settings.l2, payload);
+    if (typeof payload.l1_model === "string" && payload.l1_model.trim()) {
+      this.settings.l1.model = payload.l1_model.trim();
+    }
+    if (typeof payload.l2_model === "string" && payload.l2_model.trim()) {
+      this.settings.l2.model = payload.l2_model.trim();
+    }
+    if (payload.planner_tier === "L1" || payload.planner_tier === "L2") {
+      this.settings.planner_tier = payload.planner_tier;
+    }
+    if (typeof payload.mock_mode === "boolean") {
+      this.settings.mock_mode = payload.mock_mode;
+    }
+    saveTrialSettings(this.settings);
+    return {
+      ok: true,
+      config: toMaskedUserConfig(this.settings, this.vfs.name, this.recentWorkspaces),
+      workspace: this.workspaceInfo(),
+    };
+  }
+
+  async testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
+    const ep: StoredEndpoint = {
+      ...this.settings.l2,
+      compat: { ...this.settings.l2.compat },
+    };
+    this.applyEndpointPatch(ep, payload);
+    if (typeof payload.l2_model === "string" && payload.l2_model.trim()) {
+      ep.model = payload.l2_model.trim();
+    }
+    return testBrowserEndpoint(ep);
+  }
+
+  async setWorkspace(path: string): Promise<WorkspaceReply> {
+    const cleaned = path.trim();
+    if (!cleaned || cleaned === "vfs://starter-calc") {
+      this.vfs.resetToStarter(false);
+    } else if (cleaned === "vfs://starter-calc-conflict") {
+      this.vfs.resetToStarter(true);
+    } else {
+      return {
+        ok: false,
+        error:
+          "Browser trial uses an in-memory VFS (starter-calc). Click Browse… on Chromium to load a local folder, or download the Desktop binary for full local filesystem & Git access.",
+      };
+    }
+    this.recordRecent(this.vfs.name);
+    return {
+      ok: true,
+      workspace: this.workspaceInfo(),
+      recent_workspaces: [...this.recentWorkspaces],
+    };
+  }
+
+  async browseWorkspace(): Promise<WorkspaceReply> {
+    const picked = await pickLocalDirectoryIntoVfs();
+    if (picked.cancelled) {
+      return { ok: true, supported: picked.supported, cancelled: true };
+    }
+    if (!picked.supported || !picked.files || !picked.name) {
+      return {
+        ok: false,
+        supported: picked.supported,
+        error: picked.error ?? "Folder picker unavailable in this browser",
+      };
+    }
+    this.vfs.loadFiles(picked.name, picked.files);
+    const loadedProposal = this.vfs.read("proposal.md");
+    if (loadedProposal) {
+      this.proposalMd = loadedProposal;
+    }
+    this.recordRecent(picked.name);
+    return {
+      ok: true,
+      supported: true,
+      cancelled: false,
+      workspace: this.workspaceInfo(),
+      recent_workspaces: [...this.recentWorkspaces],
+    };
+  }
+
+  private recordRecent(name: string): void {
+    this.recentWorkspaces = [name, ...this.recentWorkspaces.filter((x) => x !== name)].slice(0, 6);
+  }
+
+  async intentChat(
+    message: string,
+    options: { reset?: boolean; generate_proposal?: boolean } = {}
+  ): Promise<ApiReply> {
+    if (options.reset) {
+      this.intentMessages = [];
+    }
+    const trimmed = message.trim();
+    const effectiveUserMsg =
+      trimmed ||
+      (options.generate_proposal
+        ? "Synthesize a concise, grounded proposal.md for the current virtual workspace."
+        : "");
+    if (!effectiveUserMsg) {
+      return { ok: false, error: "Message cannot be empty", state: this.snapshotState() };
+    }
+
+    this.intentMessages.push({
+      role: "user",
+      content: effectiveUserMsg,
+      ts: new Date().toISOString(),
+    });
+
+    if (this.settings.mock_mode) {
+      const filesList = this.vfs
+        .entries()
+        .map((e) => `\`${e.path}\``)
+        .join(", ");
+      const generatedProposal = `# Proposal\n\n## Objective\n${
+        trimmed
+          ? trimmed
+          : "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
+      }\n\n## Invariants\n- Preserve existing exports (\`add\`, \`clamp\`, \`formatSum\`).\n- Verify via \`node tests/test_math.js\` in the sandboxed Web Worker.\n\n## Non-Goals\n- Do not modify \`proposal.md\`.\n- Do not expand beyond the approved diff-path allowlist without L2 escalation.\n`;
+      const reply = options.generate_proposal
+        ? `Synthesized \`proposal.md\` grounded in workspace files (${filesList}). Review and click **Push Proposal** to run Stage 1 PreFilter + Stage 2 Intent Audit.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``
+        : `Scoped against browser VFS (${filesList}). Click **Generate proposal.md** to write the structured proposal, or toggle **Offline Demo Mode** off in Settings to chat with your own OpenAI-compatible model.`;
+      this.intentMessages.push({
+        role: "assistant",
+        content: reply,
+        ts: new Date().toISOString(),
+      });
+      let proposalUpdated = false;
+      if (options.generate_proposal) {
+        this.proposalMd = generatedProposal;
+        this.vfs.write("proposal.md", generatedProposal);
+        proposalUpdated = true;
+      }
+      this.emit("intent", "intent_chat_turn", {
+        mock: true,
+        proposal_updated: proposalUpdated,
+      });
+      return { ok: true, reply, proposal_updated: proposalUpdated, state: this.snapshotState() };
+    }
+
+    // Live BYOK browser fetch call
+    const filesOverview = this.vfs
+      .entries()
+      .map((e) => `- ${e.path} (${e.bytes} B)`)
+      .join("\n");
+    const msgs: ChatMessageParam[] = [
+      {
+        role: "system",
+        content: `${INTENT_SYSTEM_PROMPT}\n\nCurrent virtual workspace (${this.vfs.name}):\n${filesOverview}\n\nCurrent proposal.md:\n${this.proposalMd}`,
+      },
+      ...this.intentMessages.map((m) => ({ role: m.role, content: m.content })),
+    ];
+
+    const res = await callBrowserOpenAi(this.settings.l2, msgs, { maxTokens: 1600, temperature: 0.3 });
+    if (!res.ok) {
+      this.emit("intent", "intent_chat_error", {
+        http_status: res.http_status,
+        error: res.error,
+        cors_suspected: res.cors_suspected ?? false,
+      });
+      return { ok: false, error: res.error ?? "Intent chat failed", state: this.snapshotState() };
+    }
+
+    this.emit("intent", "llm_turn", {
+      purpose: "intent_chat",
+      model: this.settings.l2.model,
+      tokens_in: res.tokens_in,
+      tokens_out: res.tokens_out,
+      latency_ms: res.latency_ms,
+    });
+
+    this.intentMessages.push({
+      role: "assistant",
+      content: res.content,
+      ts: new Date().toISOString(),
+    });
+
+    let proposalUpdated = false;
+    const extracted = extractProposalMarkdown(res.content);
+    if (extracted && (options.generate_proposal || res.content.includes("# Proposal"))) {
+      this.proposalMd = extracted;
+      this.vfs.write("proposal.md", extracted);
+      proposalUpdated = true;
+    }
+
+    this.emit("intent", "intent_chat_turn", {
+      proposal_updated: proposalUpdated,
+      model: this.settings.l2.model,
+    });
+    return {
+      ok: true,
+      reply: res.content,
+      proposal_updated: proposalUpdated,
+      state: this.snapshotState(),
+    };
+  }
+
+  async pushProposal(
+    content: string,
+    options: { conflictDemo: boolean; mockMode: boolean; async?: boolean }
+  ): Promise<ApiReply> {
+    if (this.busy) {
+      return { ok: false, error: "A run is already in progress", state: this.snapshotState() };
+    }
+    this.proposalMd = content;
+    this.conflictDemo = options.conflictDemo;
+    this.settings.mock_mode = options.mockMode;
+    this.runId = `trial-${Date.now()}`;
+    this.events = [];
+    this.seq = 0;
+    this.planMd = "";
+    this.planRejections = 0;
+    this.prefilter = undefined;
+    this.intentAudit = undefined;
+    this.escalation = undefined;
+    this.tier = this.settings.planner_tier;
+    this.phase = "Planning";
+    this.busy = true;
+    this.statusMessage = `Planning with ${this.tier} in browser VFS...`;
+    this.runtime.clearRunState();
+
+    // Seed clean conflict demo workspace if conflict demo is toggled in Offline Demo Mode
+    if (this.settings.mock_mode && this.vfs.name.startsWith("vfs://starter-calc")) {
+      this.vfs.resetToStarter(this.conflictDemo);
+    }
+    this.vfs.write("proposal.md", this.proposalMd);
+    this.vfs.takeBaselineSnapshot();
+
+    this.emit("intent", "proposal_pushed", {
+      bytes: content.length,
+      workspace: this.vfs.name,
+      mock_mode: this.settings.mock_mode,
+      conflict_demo: this.conflictDemo,
+    });
+
+    const runPlanning = async () => {
+      try {
+        if (this.settings.mock_mode) {
+          await this.runMockPlanning();
+        } else {
+          await this.runLivePlanning();
+        }
+      } catch (err) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: err instanceof Error ? err.message : "Planning error",
+        });
+      } finally {
+        this.busy = false;
+        this.statusMessage =
+          this.phase === "IntentAudit"
+            ? "Plan verified — ready to approve"
+            : `Phase: ${this.phase}`;
+      }
+    };
+
+    if (options.async) {
+      void runPlanning();
+      return { ok: true, state: this.snapshotState() };
+    }
+    await runPlanning();
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  private async runMockPlanning(): Promise<void> {
+    await sleep(160);
+    const r1 = await this.runtime.readFile({ path: "src/math.js" });
+    this.emit("execution", "tool_call", { tool: "read_file", path: "src/math.js", ok: r1.ok });
+    const r2 = await this.runtime.readFile({ path: "tests/test_math.js" });
+    this.emit("execution", "tool_call", { tool: "read_file", path: "tests/test_math.js", ok: r2.ok });
+
+    this.emit("execution", "llm_turn", {
+      purpose: "planning",
+      model: `${this.tier.toLowerCase()}-demo`,
+      tokens_in: 410,
+      tokens_out: 185,
+      latency_ms: 140,
+    });
+
+    const draft = `# Plan\n\n## allowlist\n- src/math.js\n\n## cited_files_and_symbols\n- src/math.js: add, normalize\n- tests/test_math.js: add\n\n## milestones_or_steps\n1. Inspect \`src/math.js\` and fix \`add(a, b)\` operator from subtraction to addition.\n2. Run \`node tests/test_math.js\` inside the sandboxed Web Worker and verify exit code 0.\n\n## acceptance_command\nnode tests/test_math.js\n`;
+
+    const draftRes = this.runtime.draftPlan("Planning", { content: draft });
+    this.emit("intent", "tool_call", { tool: "draft_plan", ok: draftRes.ok, bytes: draft.length });
+    this.planMd = draft;
+    await this.runVerificationGate();
+  }
+
+  private async runLivePlanning(): Promise<void> {
+    const ep = this.tier === "L1" ? this.settings.l1 : this.settings.l2;
+    const filesList = this.vfs
+      .entries()
+      .map((e) => `- ${e.path}`)
+      .join("\n");
+
+    const messages: ChatMessageParam[] = [
+      { role: "system", content: L2_SYSTEM_PROMPT },
+      {
+        role: "user",
+        content: `Inspect this virtual workspace and call draft_plan to produce plan.md.\n\nFiles:\n${filesList}\n\nproposal.md:\n${this.proposalMd}\n\nRemember: plan.md MUST contain exact headings:\n## allowlist\n## cited_files_and_symbols\n## milestones_or_steps\n## acceptance_command\nFor JS tests, use 'node tests/test_math.js' or 'check' as the acceptance command.`,
+      },
+    ];
+
+    const tools = makeToolSchemas("Planning", this.tier);
+    for (let iter = 0; iter < 8; iter++) {
+      this.statusMessage = `Planning turn ${iter + 1} (${ep.model})...`;
+      const res = await callBrowserOpenAi(ep, messages, { tools, maxTokens: 1600 });
+      if (!res.ok) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: res.error ?? "LLM call failed during Planning",
+        });
+        return;
+      }
+
+      this.emit("execution", "llm_turn", {
+        purpose: "planning",
+        model: ep.model,
+        tokens_in: res.tokens_in,
+        tokens_out: res.tokens_out,
+        latency_ms: res.latency_ms,
+        tool_calls: res.tool_calls.map((t) => t.function.name),
+      });
+
+      messages.push({
+        role: "assistant",
+        content: res.content || null,
+        tool_calls: res.tool_calls.length > 0 ? res.tool_calls : undefined,
+      });
+
+      if (res.tool_calls.length === 0) {
+        if (res.content.includes("## allowlist") && res.content.includes("## acceptance_command")) {
+          const dr = this.runtime.draftPlan("Planning", { content: res.content });
+          this.emit("intent", "tool_call", { tool: "draft_plan", ok: dr.ok, fallback: true });
+          this.planMd = res.content;
+          await this.runVerificationGate();
+          return;
+        }
+        messages.push({
+          role: "user",
+          content:
+            "Please call the draft_plan tool with the complete plan.md containing ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, and ## acceptance_command.",
+        });
+        continue;
+      }
+
+      for (const tc of res.tool_calls) {
+        const name = tc.function.name;
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function.arguments || "{}") as Record<string, unknown>;
+        } catch {
+          args = {};
+        }
+
+        let toolOut: { ok: boolean; data?: Record<string, unknown>; error?: string };
+        if (name === "read_file") {
+          toolOut = await this.runtime.readFile(args);
+        } else if (name === "search_repo") {
+          toolOut = this.runtime.searchRepo(args);
+        } else if (name === "run_cmd") {
+          toolOut = await this.runtime.runCmd("Planning", args);
+        } else if (name === "draft_plan") {
+          toolOut = this.runtime.draftPlan("Planning", args);
+          this.emit("intent", toolOut.ok ? "tool_call" : "tool_blocked", {
+            tool: "draft_plan",
+            ok: toolOut.ok,
+            error: toolOut.error,
+          });
+          if (toolOut.ok) {
+            this.planMd = String(args.content ?? "");
+            await this.runVerificationGate();
+            return;
+          }
+        } else {
+          toolOut = { ok: false, error: `Tool '${name}' is not allowed in Planning phase` };
+        }
+
+        if (name !== "draft_plan") {
+          this.emit("execution", toolOut.ok ? "tool_call" : "tool_blocked", {
+            tool: name,
+            args,
+            ok: toolOut.ok,
+            error: toolOut.error,
+          });
+        }
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolOut),
+        });
+      }
+    }
+
+    this.phase = "Halted";
+    this.emit("execution", "circuit_breaker_halt", {
+      reason: "Planning exceeded max iterations without drafting a verified plan",
+    });
+  }
+
+  private async runVerificationGate(): Promise<boolean> {
+    this.phase = "PreFilterCheck";
+    this.prefilter = runStage1PreFilter(this.planMd, this.vfs);
+
+    if (!this.prefilter.passed) {
+      this.planRejections += 1;
+      this.emit("intent", "prefilter_rejected", {
+        errors: this.prefilter.errors,
+        rejections: this.planRejections,
+      });
+      if (this.planRejections >= 3) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: `max_plan_rejections (${this.planRejections}/3) exceeded`,
+        });
+      } else {
+        this.phase = "Planning";
+      }
+      return false;
+    }
+
+    this.emit("intent", "prefilter_passed", {
+      allowlist: this.prefilter.allowlist,
+      acceptance_command: this.prefilter.acceptance_command,
+    });
+
+    this.phase = "IntentAudit";
+    this.intentAudit = runStage2DeterministicAudit(this.proposalMd, this.planMd);
+    if (!this.intentAudit.approved) {
+      this.planRejections += 1;
+      this.emit("intent", "intent_audit_rejected", {
+        summary: this.intentAudit.summary,
+        violations: this.intentAudit.violations,
+      });
+      this.phase = this.planRejections >= 3 ? "Halted" : "Planning";
+      return false;
+    }
+
+    this.runtime.setApprovedAllowlist(this.prefilter.allowlist);
+    this.emit("intent", "intent_audit_approved", {
+      summary: this.intentAudit.summary,
+      allowlist: this.prefilter.allowlist,
+    });
+    return true;
+  }
+
+  async verifyPlan(planMd?: string): Promise<ApiReply> {
+    if (planMd !== undefined) {
+      this.planMd = planMd;
+      this.vfs.write("plan.md", planMd);
+    }
+    if (!this.planMd.trim()) {
+      return { ok: false, error: "No plan.md available to verify", state: this.snapshotState() };
+    }
+    await this.runVerificationGate();
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  async rejectPlan(reason: string): Promise<ApiReply> {
+    this.planRejections += 1;
+    this.phase = this.planRejections >= 3 ? "Halted" : "Planning";
+    this.emit("intent", "intent_audit_rejected", {
+      reason: reason || "User rejected plan",
+      rejections: this.planRejections,
+    });
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  async approvePlan(asyncRun = true): Promise<ApiReply> {
+    if (this.phase !== "IntentAudit" || !this.prefilter?.passed) {
+      return {
+        ok: false,
+        error: `Cannot approve plan in phase '${this.phase}'`,
+        state: this.snapshotState(),
+      };
+    }
+
+    this.vfs.takeBaselineSnapshot();
+    this.runtime.setApprovedAllowlist(this.prefilter.allowlist);
+    this.tier = "L1";
+    this.phase = "Executing";
+    this.busy = true;
+    this.statusMessage = "Executing approved plan under L1 hard gates...";
+    this.emit("intent", "plan_approved", {
+      allowlist: this.prefilter.allowlist,
+      acceptance_command: this.prefilter.acceptance_command,
+    });
+
+    const runExec = async () => {
+      try {
+        if (this.settings.mock_mode) {
+          await this.runMockExecutionL1();
+        } else {
+          await this.runLiveExecution("L1");
+        }
+      } catch (err) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: err instanceof Error ? err.message : "Execution failed",
+        });
+      } finally {
+        this.busy = false;
+        this.statusMessage = `Phase: ${this.phase}`;
+      }
+    };
+
+    if (asyncRun) {
+      void runExec();
+      return { ok: true, state: this.snapshotState() };
+    }
+    await runExec();
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  private async runMockExecutionL1(): Promise<void> {
+    await sleep(160);
+    const readRes = await this.runtime.readFile({ path: "src/math.js" });
+    this.emit("execution", "tool_call", {
+      tool: "read_file",
+      path: "src/math.js",
+      sha256: readRes.data?.sha256,
+      ok: readRes.ok,
+    });
+
+    this.emit("execution", "llm_turn", {
+      purpose: "executing",
+      model: "l1-demo",
+      tokens_in: 360,
+      tokens_out: 120,
+      latency_ms: 110,
+    });
+
+    const editRes = await this.runtime.editFile("Executing", "L1", {
+      path: "src/math.js",
+      old_text: "return normalize(a) - normalize(b);",
+      new_text: "return normalize(a) + normalize(b);",
+    });
+    this.emit("execution", editRes.ok ? "tool_call" : "tool_blocked", {
+      tool: "edit_file",
+      path: "src/math.js",
+      ok: editRes.ok,
+      data: editRes.data,
+      error: editRes.error,
+    });
+
+    const cmd = this.prefilter?.acceptance_command || "node tests/test_math.js";
+    const verifyRes = await this.runtime.runCmd("Executing", { command: cmd });
+    const exitCode = Number(verifyRes.data?.exit_code ?? 1);
+    this.emit("execution", "verification_result", {
+      command: cmd,
+      exit_code: exitCode,
+      stdout: verifyRes.data?.stdout ?? "",
+      stderr: verifyRes.data?.stderr ?? "",
+      duration_ms: verifyRes.data?.duration_ms ?? 0,
+    });
+
+    if (exitCode === 0) {
+      this.phase = "Completed";
+      this.emit("execution", "run_finished", {
+        exit_code: 0,
+        final_phase: "Completed",
+        note: "Verified in sandboxed Web Worker",
+      });
+      return;
+    }
+
+    // Conflict scenario: L1 discovers root cause in src/normalize.js, gets physically blocked from out-of-allowlist & plan.md edits, then escalates cleanly!
+    const normRead = await this.runtime.readFile({ path: "src/normalize.js" });
+    this.emit("execution", "tool_call", {
+      tool: "read_file",
+      path: "src/normalize.js",
+      ok: normRead.ok,
+    });
+
+    const blockedAllow = await this.runtime.editFile("Executing", "L1", {
+      path: "src/normalize.js",
+      old_text: "return Number(value) * 0;",
+      new_text: "return Number(value);",
+    });
+    this.emit("execution", "tool_blocked", {
+      tool: "edit_file",
+      path: "src/normalize.js",
+      error: blockedAllow.error,
+    });
+
+    const blockedPlan = await this.runtime.editFile("Executing", "L1", {
+      path: "plan.md",
+      content: "# hacked",
+    });
+    this.emit("execution", "tool_blocked", {
+      tool: "edit_file",
+      path: "plan.md",
+      error: blockedPlan.error,
+    });
+
+    const esc = this.runtime.escalate("L1", {
+      observed_facts: [
+        "src/math.js fixed to normalize(a) + normalize(b)",
+        `run_cmd('${cmd}') failed with exit_code=${exitCode}`,
+        "src/normalize.js returns Number(value) * 0 (always 0)",
+      ],
+      conflict_point: "Root cause lies in src/normalize.js outside approved L1 allowlist [src/math.js]",
+      blocker: "L1 physically blocked from editing src/normalize.js or expanding plan.md",
+    });
+    this.escalation = esc.report;
+    this.phase = "Escalated";
+    this.emit("execution", "escalated", esc.report as unknown as Record<string, unknown>);
+  }
+
+  async escalateToL2(asyncRun = true): Promise<ApiReply> {
+    if (this.phase !== "Escalated") {
+      return {
+        ok: false,
+        error: `Cannot escalate to L2 from phase '${this.phase}'`,
+        state: this.snapshotState(),
+      };
+    }
+
+    this.tier = "L2";
+    this.phase = "Executing";
+    this.busy = true;
+    this.statusMessage = "Elevated to L2 — updating plan & re-verifying...";
+    this.emit("execution", "elevated_to_l2", {
+      escalation: this.escalation,
+    });
+
+    const runL2 = async () => {
+      try {
+        if (this.settings.mock_mode) {
+          await this.runMockElevationL2();
+        } else {
+          await this.runLiveExecution("L2");
+        }
+      } catch (err) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: err instanceof Error ? err.message : "L2 execution failed",
+        });
+      } finally {
+        this.busy = false;
+        this.statusMessage = `Phase: ${this.phase}`;
+      }
+    };
+
+    if (asyncRun) {
+      void runL2();
+      return { ok: true, state: this.snapshotState() };
+    }
+    await runL2();
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  private async runMockElevationL2(): Promise<void> {
+    await sleep(160);
+    this.emit("execution", "llm_turn", {
+      purpose: "l2_replan",
+      model: "l2-demo",
+      tokens_in: 520,
+      tokens_out: 210,
+      latency_ms: 150,
+    });
+
+    const updatedPlan = `# Plan (Updated by L2)\n\n## allowlist\n- src/math.js\n- src/normalize.js\n\n## cited_files_and_symbols\n- src/math.js: add, normalize\n- src/normalize.js: normalize\n- tests/test_math.js: add\n\n## milestones_or_steps\n1. Fix \`normalize(value)\` in \`src/normalize.js\` to return \`Number(value)\`.\n2. Keep \`add(a, b)\` in \`src/math.js\` summing normalized inputs.\n3. Verify with \`node tests/test_math.js\` (exit code 0).\n\n## acceptance_command\nnode tests/test_math.js\n`;
+
+    const upd = this.runtime.updatePlan("L2", {
+      content: updatedPlan,
+      citations: ["src/normalize.js:normalize", "src/math.js:add"],
+    });
+    this.emit("intent", "tool_call", { tool: "update_plan", ok: upd.ok, bytes: updatedPlan.length });
+    this.planMd = updatedPlan;
+
+    const verified = await this.runVerificationGate();
+    if (!verified) return;
+
+    this.phase = "Executing";
+    const rNorm = await this.runtime.readFile({ path: "src/normalize.js" });
+    this.emit("execution", "tool_call", { tool: "read_file", path: "src/normalize.js", ok: rNorm.ok });
+
+    const eNorm = await this.runtime.editFile("Executing", "L2", {
+      path: "src/normalize.js",
+      old_text: "return Number(value) * 0;",
+      new_text: "return Number(value);",
+    });
+    this.emit("execution", eNorm.ok ? "tool_call" : "tool_blocked", {
+      tool: "edit_file",
+      path: "src/normalize.js",
+      ok: eNorm.ok,
+      data: eNorm.data,
+      error: eNorm.error,
+    });
+
+    const cmd = this.prefilter?.acceptance_command || "node tests/test_math.js";
+    const verifyRes = await this.runtime.runCmd("Executing", { command: cmd });
+    const exitCode = Number(verifyRes.data?.exit_code ?? 1);
+    this.emit("execution", "verification_result", {
+      command: cmd,
+      exit_code: exitCode,
+      stdout: verifyRes.data?.stdout ?? "",
+      stderr: verifyRes.data?.stderr ?? "",
+      duration_ms: verifyRes.data?.duration_ms ?? 0,
+    });
+
+    if (exitCode === 0) {
+      this.escalation = undefined;
+      this.phase = "Completed";
+      this.emit("execution", "run_finished", {
+        exit_code: 0,
+        final_phase: "Completed",
+        resolved_by: "L2",
+      });
+    } else {
+      this.phase = "Halted";
+      this.emit("execution", "circuit_breaker_halt", {
+        reason: `Acceptance command failed under L2 (exit_code=${exitCode})`,
+      });
+    }
+  }
+
+  private async runLiveExecution(activeTier: "L1" | "L2"): Promise<void> {
+    const ep = activeTier === "L1" ? this.settings.l1 : this.settings.l2;
+    const acceptance = this.prefilter?.acceptance_command || "node tests/test_math.js";
+
+    const messages: ChatMessageParam[] = [
+      { role: "system", content: activeTier === "L1" ? L1_SYSTEM_PROMPT : L2_SYSTEM_PROMPT },
+      {
+        role: "user",
+        content:
+          `Execute the approved plan below.\n\nproposal.md:\n${this.proposalMd}\n\nplan.md:\n${this.planMd}\n` +
+          (this.escalation
+            ? `\nPrevious L1 Escalation Report:\n${JSON.stringify(this.escalation, null, 2)}\n`
+            : "") +
+          `\nRemember: call read_file before edit_file, and finish by running '${acceptance}' via run_cmd until exit_code is 0.`,
+      },
+    ];
+
+    const tools = makeToolSchemas("Executing", activeTier);
+    let lastVerifyExit = -1;
+
+    for (let iter = 0; iter < 10; iter++) {
+      this.statusMessage = `${activeTier} executing turn ${iter + 1} (${ep.model})...`;
+      const res = await callBrowserOpenAi(ep, messages, { tools, maxTokens: 1800 });
+      if (!res.ok) {
+        this.phase = "Halted";
+        this.emit("execution", "circuit_breaker_halt", {
+          reason: res.error ?? "LLM call failed during Executing",
+        });
+        return;
+      }
+
+      this.emit("execution", "llm_turn", {
+        purpose: "executing",
+        model: ep.model,
+        tokens_in: res.tokens_in,
+        tokens_out: res.tokens_out,
+        latency_ms: res.latency_ms,
+        tool_calls: res.tool_calls.map((t) => t.function.name),
+      });
+
+      messages.push({
+        role: "assistant",
+        content: res.content || null,
+        tool_calls: res.tool_calls.length > 0 ? res.tool_calls : undefined,
+      });
+
+      if (res.tool_calls.length === 0) {
+        if (lastVerifyExit === 0) {
+          this.phase = "Completed";
+          this.emit("execution", "run_finished", {
+            exit_code: 0,
+            final_phase: "Completed",
+          });
+          return;
+        }
+        // Run acceptance command automatically before declaring done ("No Proof, No Done")
+        const autoCheck = await this.runtime.runCmd("Executing", { command: acceptance });
+        const code = Number(autoCheck.data?.exit_code ?? 1);
+        this.emit("execution", "verification_result", {
+          command: acceptance,
+          exit_code: code,
+          stdout: autoCheck.data?.stdout ?? "",
+          stderr: autoCheck.data?.stderr ?? "",
+          duration_ms: autoCheck.data?.duration_ms ?? 0,
+        });
+        if (code === 0) {
+          this.phase = "Completed";
+          this.emit("execution", "run_finished", { exit_code: 0, final_phase: "Completed" });
+          return;
+        }
+        messages.push({
+          role: "user",
+          content: `Acceptance command '${acceptance}' exited with ${code}.\nstderr:\n${String(
+            autoCheck.data?.stderr ?? ""
+          )}\nFix the issue or call ${activeTier === "L1" ? "escalate" : "update_plan"}.`,
+        });
+        continue;
+      }
+
+      for (const tc of res.tool_calls) {
+        const name = tc.function.name;
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function.arguments || "{}") as Record<string, unknown>;
+        } catch {
+          args = {};
+        }
+
+        let toolOut: { ok: boolean; data?: Record<string, unknown>; error?: string };
+        if (name === "read_file") {
+          toolOut = await this.runtime.readFile(args);
+        } else if (name === "search_repo") {
+          toolOut = this.runtime.searchRepo(args);
+        } else if (name === "edit_file") {
+          toolOut = await this.runtime.editFile("Executing", activeTier, args);
+        } else if (name === "run_cmd") {
+          toolOut = await this.runtime.runCmd("Executing", args);
+          if (toolOut.ok) {
+            const code = Number(toolOut.data?.exit_code ?? 1);
+            lastVerifyExit = code;
+            this.emit("execution", "verification_result", {
+              command: args.command,
+              exit_code: code,
+              stdout: toolOut.data?.stdout ?? "",
+              stderr: toolOut.data?.stderr ?? "",
+              duration_ms: toolOut.data?.duration_ms ?? 0,
+            });
+          }
+        } else if (name === "escalate") {
+          const esc = this.runtime.escalate(activeTier, args);
+          toolOut = esc.result;
+          if (esc.report) {
+            this.escalation = esc.report;
+            this.phase = "Escalated";
+            this.emit("execution", "escalated", esc.report as unknown as Record<string, unknown>);
+            return;
+          }
+        } else if (name === "update_plan") {
+          toolOut = this.runtime.updatePlan(activeTier, args);
+          this.emit("intent", toolOut.ok ? "tool_call" : "tool_blocked", {
+            tool: "update_plan",
+            ok: toolOut.ok,
+            error: toolOut.error,
+          });
+          if (toolOut.ok) {
+            this.planMd = String(args.content ?? "");
+            const okVerify = await this.runVerificationGate();
+            if (!okVerify) {
+              messages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: JSON.stringify({
+                  ok: false,
+                  error: "Updated plan rejected by PreFilter/IntentAudit",
+                  errors: this.prefilter?.errors ?? [],
+                }),
+              });
+              continue;
+            }
+            this.phase = "Executing";
+          }
+        } else {
+          toolOut = { ok: false, error: `Unknown or unauthorized tool '${name}' for ${activeTier}` };
+        }
+
+        if (name !== "update_plan") {
+          this.emit("execution", toolOut.ok ? "tool_call" : "tool_blocked", {
+            tool: name,
+            args,
+            ok: toolOut.ok,
+            error: toolOut.error,
+          });
+        }
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolOut),
+        });
+      }
+    }
+
+    this.phase = "Halted";
+    this.emit("execution", "circuit_breaker_halt", {
+      reason: `Max execution iterations (10) reached under ${activeTier}`,
+    });
+  }
+
+  async rollback(): Promise<ApiReply> {
+    const ok = this.vfs.rollback();
+    if (!ok) {
+      return { ok: false, error: "No VFS snapshot available", state: this.snapshotState() };
+    }
+    this.phase = "Idle";
+    this.escalation = undefined;
+    this.emit("execution", "git_rollback", {
+      workspace: this.vfs.name,
+      restored: true,
+    });
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  // Optional VFS inspection & export helpers for Web Trial UI
+  async listFiles(): Promise<VirtualFileEntry[]> {
+    return this.vfs.entries();
+  }
+
+  async readWorkspaceFile(path: string): Promise<string | null> {
+    return this.vfs.read(path);
+  }
+
+  async writeWorkspaceFile(path: string, content: string): Promise<void> {
+    this.vfs.write(path, content);
+  }
+
+  async resetWorkspace(): Promise<SessionState> {
+    this.vfs.resetToStarter(this.conflictDemo);
+    this.proposalMd = DEFAULT_TRIAL_PROPOSAL;
+    this.planMd = "";
+    this.phase = "Idle";
+    this.prefilter = undefined;
+    this.intentAudit = undefined;
+    this.escalation = undefined;
+    this.events = [];
+    this.seq = 0;
+    return this.snapshotState();
+  }
+
+  async exportWorkspaceZip(): Promise<{ filename: string; blob: Blob }> {
+    const slug = this.vfs.name.replace(/^vfs:\/\//, "").replace(/[^a-zA-Z0-9._-]+/g, "-") || "workspace";
+    return {
+      filename: `${slug}-thermal-trial.zip`,
+      blob: buildZipBlob(this.vfs.snapshotAll()),
+    };
+  }
+}

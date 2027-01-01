@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
+    "dev:trial": "vite --mode trial --host 127.0.0.1 --port 5174",
     "typecheck": "tsc --noEmit",
     "build": "vite build",
+    "build:trial": "vite build --mode trial",
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "devDependencies": {

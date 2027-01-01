@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'site/**'
+      - 'shell/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy site to GitHub Pages
+    name: Build Trial Shell & Deploy GitHub Pages
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -28,6 +29,29 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: shell/pnpm-lock.yaml
+
+      - name: Build Browser Trial Web Shell into site/try/
+        working-directory: shell
+        env:
+          VITE_THERMAL_MODE: trial
+          VITE_BASE_PATH: /thermal/try/
+          VITE_OUT_DIR: ../site/try
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build:trial
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

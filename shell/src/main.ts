@@ -1,5 +1,5 @@
 import "./styles.css";
-import { ThermalApiClient } from "./client";
+import { createBackend, type ThermalBackend, type VirtualFileEntry } from "./client";
 import type {
   ConfigTestReply,
   EventRecord,
@@ -9,6 +9,8 @@ import type {
   StreamKind,
   WorkspaceInfo,
 } from "./types";
+
+const DESKTOP_DOWNLOAD_URL = "https://dwwlsm.github.io/thermal/#download";
 
 const DEFAULT_PROPOSAL = `# Proposal
 
@@ -74,9 +76,15 @@ interface UiState {
   events: EventRecord[];
   expandedSeqs: Set<number>;
   draft: SettingsDraft;
+  vfsFiles: VirtualFileEntry[];
+  vfsOpen: boolean;
+  vfsSelectedPath: string;
+  vfsSelectedContent: string;
+  vfsHtmlPreview: string | null;
 }
 
-const api = new ThermalApiClient("");
+const api: ThermalBackend = createBackend();
+const isTrialMode = import.meta.env.VITE_THERMAL_MODE === "trial";
 
 const state: UiState = {
   connected: false,
@@ -110,9 +118,14 @@ const state: UiState = {
     supportsDeveloperRole: true,
     maxTokensField: "max_tokens",
     thinkingFormat: "none",
-    mockMode: false,
+    mockMode: isTrialMode,
     workspaceInput: "",
   },
+  vfsFiles: [],
+  vfsOpen: false,
+  vfsSelectedPath: "",
+  vfsSelectedContent: "",
+  vfsHtmlPreview: null,
 };
 
 let pollTimer: number | null = null;
@@ -149,6 +162,40 @@ function syncDraftFromConfig(cfg: MaskedUserConfig, ws?: WorkspaceInfo): void {
   };
 }
 
+async function refreshVfsSnapshot(): Promise<void> {
+  if (!isTrialMode || !api.listFiles) return;
+  state.vfsFiles = await api.listFiles();
+  if (state.vfsSelectedPath && api.readWorkspaceFile) {
+    const content = await api.readWorkspaceFile(state.vfsSelectedPath);
+    if (content !== null) {
+      state.vfsSelectedContent = content;
+    }
+  } else if (state.vfsFiles.length > 0 && api.readWorkspaceFile) {
+    const preferred =
+      state.vfsFiles.find((f) => f.path === "src/math.js") ?? state.vfsFiles[0];
+    if (preferred) {
+      state.vfsSelectedPath = preferred.path;
+      state.vfsSelectedContent = (await api.readWorkspaceFile(preferred.path)) ?? "";
+    }
+  }
+  if (api.readWorkspaceFile) {
+    state.vfsHtmlPreview = await api.readWorkspaceFile("index.html");
+  }
+}
+
+async function triggerVfsZipExport(): Promise<void> {
+  if (!api.exportWorkspaceZip) return;
+  const { filename, blob } = await api.exportWorkspaceZip();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function startPollingIfBusy(): void {
   if (pollTimer !== null) return;
   pollTimer = window.setInterval(async () => {
@@ -157,6 +204,7 @@ function startPollingIfBusy(): void {
       if (s) {
         state.session = s;
         state.workspace = s.workspace;
+        await refreshVfsSnapshot();
         render();
         if (!s.busy && pollTimer !== null) {
           window.clearInterval(pollTimer);
@@ -166,7 +214,7 @@ function startPollingIfBusy(): void {
     } catch {
       // Keep waiting silently until reconnect.
     }
-  }, 800);
+  }, 500);
 }
 
 function getPrimaryAction(): { label: string; run: () => Promise<void> } {
@@ -234,11 +282,17 @@ async function runApiCall(fn: () => Promise<{ ok: boolean; error?: string; state
       state.session = reply.state;
       state.workspace = reply.state.workspace;
     }
+    await refreshVfsSnapshot();
     if (!reply.ok && reply.error) {
       state.errorBanner = reply.error;
     }
   } catch (err) {
-    state.errorBanner = err instanceof Error ? err.message : "Failed to reach thermal-core on 127.0.0.1";
+    state.errorBanner =
+      err instanceof Error
+        ? err.message
+        : isTrialMode
+          ? "Browser trial action failed"
+          : "Failed to reach thermal-core on 127.0.0.1";
   } finally {
     state.busy = false;
     render();
@@ -377,8 +431,33 @@ function getPaletteActions(): PaletteAction[] {
       label: "Collapse All Execution Details",
       run: () => {
         state.expandedSeqs.clear();
+        state.vfsOpen = false;
       },
     },
+    ...(isTrialMode
+      ? [
+          {
+            id: "export-zip",
+            label: "Export Virtual Workspace (.zip)",
+            run: async () => {
+              await triggerVfsZipExport();
+            },
+          },
+          {
+            id: "reset-vfs",
+            label: "Reset Virtual Workspace to Starter Project",
+            run: async () => {
+              if (!api.resetWorkspace) return;
+              state.session = await api.resetWorkspace();
+              state.workspace = state.session.workspace;
+              state.proposalDraft = state.session.proposal_md;
+              state.events = [];
+              state.expandedSeqs.clear();
+              await refreshVfsSnapshot();
+            },
+          },
+        ]
+      : []),
   ];
 }
 
@@ -546,8 +625,53 @@ function renderExecutionSurface(extraClass = ""): string {
         ${
           diff
             ? `<details class="event-item">
-                <summary class="event-summary"><span>Git Diff Preview</span><span class="pill">${diff.length} B</span></summary>
+                <summary class="event-summary"><span>${isTrialMode ? "VFS Diff Preview" : "Git Diff Preview"}</span><span class="pill">${diff.length} B</span></summary>
                 <pre class="event-payload">${escapeHtml(diff)}</pre>
+              </details>`
+            : ""
+        }
+
+        ${
+          isTrialMode
+            ? `<details id="vfs-explorer" class="event-item" ${state.vfsOpen ? "open" : ""}>
+                <summary class="event-summary">
+                  <span>Workspace Files (In-Browser VFS)</span>
+                  <span class="pill">${state.vfsFiles.length} files</span>
+                </summary>
+                <div class="vfs-panel">
+                  <div class="vfs-toolbar">
+                    <div class="vfs-file-pills">
+                      ${state.vfsFiles
+                        .map(
+                          (f) =>
+                            `<button class="pill clickable ${f.path === state.vfsSelectedPath ? "ok" : ""}" data-vfs-file="${escapeHtml(f.path)}">${escapeHtml(f.path)}${f.modified ? " *" : ""}</button>`
+                        )
+                        .join("")}
+                    </div>
+                    <div class="inline-row">
+                      <button id="btn-vfs-reset" class="ghost-btn">Reset</button>
+                      <button id="btn-vfs-export" class="ghost-btn">Export .zip</button>
+                    </div>
+                  </div>
+                  ${
+                    state.vfsSelectedPath
+                      ? `<textarea id="vfs-file-editor" class="editor vfs-editor" spellcheck="false">${escapeHtml(state.vfsSelectedContent)}</textarea>
+                         <div class="vfs-hint">
+                           <span>${escapeHtml(state.vfsSelectedPath)} · Web Worker JS sandbox (node/npm test/check) · Full native shell &amp; Git available in <a href="${DESKTOP_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer">Desktop binary</a>.</span>
+                           <button id="btn-vfs-save-file" class="ghost-btn">Save File</button>
+                         </div>`
+                      : ""
+                  }
+                </div>
+              </details>`
+            : ""
+        }
+
+        ${
+          isTrialMode && state.vfsHtmlPreview
+            ? `<details class="event-item">
+                <summary class="event-summary"><span>Live HTML Preview (Sandboxed iframe)</span><span class="pill">index.html</span></summary>
+                <iframe class="vfs-iframe" sandbox="allow-scripts" srcdoc="${escapeHtml(state.vfsHtmlPreview)}"></iframe>
               </details>`
             : ""
         }
@@ -584,13 +708,15 @@ function renderSettingsModal(): string {
             </div>
             <div class="status-note ${ws?.exists ? (ws.is_git_repo ? "ok" : "") : "danger"}">
               ${
-                ws
-                  ? ws.exists
-                    ? ws.is_git_repo
-                      ? `Git repo (${escapeHtml(ws.branch || "HEAD")}) · ${ws.is_clean ? "clean" : "modified"}`
-                      : "Directory exists (not a Git repo; rollback disabled)"
-                    : "Directory does not exist"
-                  : "Select a local project directory"
+                isTrialMode
+                  ? `In-Browser VFS (${escapeHtml(ws?.path || "vfs://starter-calc")}) · ${ws?.is_clean ? "clean snapshot" : "modified"} · Use Browse… on Chromium to load a local folder, or install Desktop for native shell &amp; Git.`
+                  : ws
+                    ? ws.exists
+                      ? ws.is_git_repo
+                        ? `Git repo (${escapeHtml(ws.branch || "HEAD")}) · ${ws.is_clean ? "clean" : "modified"}`
+                        : "Directory exists (not a Git repo; rollback disabled)"
+                      : "Directory does not exist"
+                    : "Select a local project directory"
               }
             </div>
             ${
@@ -661,7 +787,7 @@ function renderSettingsModal(): string {
             </label>
             <label style="display:flex;align-items:center;gap:6px;margin-top:4px">
               <input id="set-mock-mode" type="checkbox" ${state.draft.mockMode ? "checked" : ""} />
-              Offline Mock Mode (no API calls)
+              ${isTrialMode ? "Offline Demo Mode (no API key needed)" : "Offline Mock Mode (no API calls)"}
             </label>
           </div>
         </div>
@@ -747,7 +873,9 @@ function render(): void {
 
   const wsLabel = shortWorkspaceName(state.workspace?.path || state.userConfig?.workspace_path || "");
   const modelLabel = state.userConfig?.mock_mode
-    ? "mock"
+    ? isTrialMode
+      ? "demo"
+      : "mock"
     : state.userConfig?.l2.has_api_key
       ? state.userConfig.l2.model
       : "configure API";
@@ -775,13 +903,19 @@ function render(): void {
     <header class="topbar">
       <div class="brand-group">
         <span class="brand">Thermal</span>
+        ${isTrialMode ? `<span class="pill trial-pill">Web Trial (In-Browser VFS)</span>` : ""}
         <span class="pill ${phaseClass}">${escapeHtml(phase)}</span>
-        <span class="pill ${state.connected ? "ok" : ""}">${state.connected ? "SSE" : "Offline"}</span>
+        <span class="pill ${state.connected ? "ok" : ""}">${isTrialMode ? "VFS" : state.connected ? "SSE" : "Offline"}</span>
         <button id="context-pill" class="pill clickable ${!state.userConfig?.mock_mode && !state.userConfig?.l2.has_api_key ? "warn" : ""}" title="Open Settings & Workspace">
           ${escapeHtml(wsLabel)} · ${escapeHtml(modelLabel)}
         </button>
       </div>
       <div class="topbar-right">
+        ${
+          isTrialMode
+            ? `<a class="ghost-btn desktop-link" href="${DESKTOP_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer">Download Desktop</a>`
+            : ""
+        }
         <button id="palette-trigger" class="kbd-hint" title="Command Palette">⌘K</button>
         <button id="primary-action" class="primary-btn" ${isRunning ? "disabled" : ""}>
           ${escapeHtml(isRunning ? "Running..." : primary.label)}
@@ -853,6 +987,55 @@ function bindDomEvents(runPrimary: () => Promise<void>): void {
       if (el.open) state.expandedSeqs.add(seq);
       else state.expandedSeqs.delete(seq);
     });
+  });
+
+  // In-Browser VFS explorer bindings (trial mode only)
+  const vfsExplorer = document.getElementById("vfs-explorer") as HTMLDetailsElement | null;
+  vfsExplorer?.addEventListener("toggle", () => {
+    state.vfsOpen = vfsExplorer.open;
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vfs-file]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const target = btn.dataset.vfsFile;
+      if (!target || !api.readWorkspaceFile) return;
+      state.vfsSelectedPath = target;
+      state.vfsSelectedContent = (await api.readWorkspaceFile(target)) ?? "";
+      state.vfsOpen = true;
+      render();
+    });
+  });
+
+  const vfsEditor = document.getElementById("vfs-file-editor") as HTMLTextAreaElement | null;
+  vfsEditor?.addEventListener("input", () => {
+    state.vfsSelectedContent = vfsEditor.value;
+  });
+
+  document.getElementById("btn-vfs-save-file")?.addEventListener("click", async () => {
+    if (!state.vfsSelectedPath || !api.writeWorkspaceFile) return;
+    await api.writeWorkspaceFile(state.vfsSelectedPath, state.vfsSelectedContent);
+    if (state.vfsSelectedPath === "proposal.md") {
+      state.proposalDraft = state.vfsSelectedContent;
+    }
+    await refreshVfsSnapshot();
+    const s = await api.getState();
+    if (s) state.session = s;
+    render();
+  });
+
+  document.getElementById("btn-vfs-export")?.addEventListener("click", () => {
+    void triggerVfsZipExport();
+  });
+
+  document.getElementById("btn-vfs-reset")?.addEventListener("click", async () => {
+    if (!api.resetWorkspace) return;
+    state.session = await api.resetWorkspace();
+    state.workspace = state.session.workspace;
+    state.proposalDraft = state.session.proposal_md;
+    state.events = [];
+    state.expandedSeqs.clear();
+    await refreshVfsSnapshot();
+    render();
   });
 
   // Palette bindings
@@ -950,6 +1133,12 @@ function bindDomEvents(runPrimary: () => Promise<void>): void {
         if (res.recent_workspaces && state.userConfig) {
           state.userConfig.recent_workspaces = res.recent_workspaces;
         }
+        await refreshVfsSnapshot();
+        const s = await api.getState();
+        if (s) {
+          state.session = s;
+          if (s.proposal_md) state.proposalDraft = s.proposal_md;
+        }
         state.settingsFeedback = `Workspace selected: ${res.workspace.path}`;
       } else if (res.error) {
         state.errorBanner = res.error;
@@ -1008,7 +1197,9 @@ function bindDomEvents(runPrimary: () => Promise<void>): void {
       const res = await api.saveConfig(buildConfigPayloadFromDraft());
       if (res.ok && res.config) {
         syncDraftFromConfig(res.config, res.workspace);
-        state.settingsFeedback = "Settings saved to OS user config.";
+        state.settingsFeedback = isTrialMode
+          ? "Settings saved to sessionStorage (browser-only)."
+          : "Settings saved to OS user config.";
         state.errorBanner = "";
       } else if (res.error) {
         state.errorBanner = res.error;
@@ -1074,6 +1265,7 @@ async function bootstrap(): Promise<void> {
         startPollingIfBusy();
       }
     }
+    await refreshVfsSnapshot();
   } catch {
     // Bridge may still be starting; SSE reconnects automatically.
   }
@@ -1098,9 +1290,10 @@ async function bootstrap(): Promise<void> {
         ev.type === "circuit_breaker_halt" ||
         ev.type === "git_rollback"
       ) {
-        void api.getState().then((s) => {
+        void api.getState().then(async (s) => {
           if (s) {
             state.session = s;
+            await refreshVfsSnapshot();
             render();
           }
         });

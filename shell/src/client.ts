@@ -1,3 +1,5 @@
+import type { ThermalBackend } from "./backend";
+import { BrowserTrialBackend } from "./trial/browser_backend";
 import type {
   ApiReply,
   ConfigReply,
@@ -7,7 +9,10 @@ import type {
   WorkspaceReply,
 } from "./types";
 
-export class ThermalApiClient {
+export type { ThermalBackend, VirtualFileEntry } from "./backend";
+
+export class HttpBackend implements ThermalBackend {
+  readonly mode = "desktop" as const;
   private readonly baseUrl: string;
   private eventSource: EventSource | null = null;
 
@@ -39,7 +44,10 @@ export class ThermalApiClient {
   }
 
   async browseWorkspace(initialDir?: string): Promise<WorkspaceReply> {
-    return this.post<WorkspaceReply>("/api/workspace/browse", initialDir ? { initial_dir: initialDir } : {});
+    return this.post<WorkspaceReply>(
+      "/api/workspace/browse",
+      initialDir ? { initial_dir: initialDir } : {}
+    );
   }
 
   async intentChat(
@@ -145,4 +153,14 @@ export class ThermalApiClient {
     });
     return (await res.json()) as T;
   }
+}
+
+// Backwards-compatible alias for desktop bridge consumers
+export const ThermalApiClient = HttpBackend;
+
+export function createBackend(): ThermalBackend {
+  if (import.meta.env.VITE_THERMAL_MODE === "trial") {
+    return new BrowserTrialBackend();
+  }
+  return new HttpBackend("");
 }

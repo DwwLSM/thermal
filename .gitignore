@@ -25,6 +25,7 @@ thermal.local.json
 shell/node_modules/
 shell/dist/
 shell/.vite/
+site/try/
 
 # Editor / OS
 .vscode/
