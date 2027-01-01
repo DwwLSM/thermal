@@ -9,6 +9,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "thermal/bench.hpp"
 #include "thermal/config.hpp"
 #include "thermal/harness.hpp"
 #include "thermal/http_server.hpp"
@@ -249,6 +250,35 @@ int main(int argc, char** argv) {
         thermal::ThermalHttpServer srv(cfg, std::filesystem::exists(shell_dist) ? shell_dist : std::filesystem::path{});
         std::cout << "Thermal HTTP+SSE bridge listening on http://127.0.0.1:" << port << '\n';
         return srv.serve_blocking(port) > 0 ? 0 : 1;
+    }
+
+    if (cmd == "bench") {
+        std::filesystem::path suite_path;
+        std::filesystem::path runs_dir = "runs";
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--suite" && i + 1 < argc) {
+                suite_path = argv[++i];
+            } else if (arg == "--runs-dir" && i + 1 < argc) {
+                runs_dir = argv[++i];
+            } else {
+                std::cerr << "Unknown argument for 'bench': " << arg << '\n';
+                return 2;
+            }
+        }
+        if (suite_path.empty()) {
+            std::cerr << "Error: --suite <path> is required\n";
+            return 2;
+        }
+        try {
+            thermal::BenchmarkRunner bench(runs_dir);
+            const auto report = bench.run_suite(suite_path);
+            std::cout << report.to_json().dump(2) << '\n';
+            return 0;
+        } catch (const std::exception& ex) {
+            std::cerr << "Benchmark error: " << ex.what() << '\n';
+            return 1;
+        }
     }
 
     std::cerr << "Unknown or not-yet-implemented subcommand: " << cmd << '\n';

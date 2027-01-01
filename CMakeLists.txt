@@ -84,6 +84,7 @@ endif()
 
 # Core library
 add_library(thermal_core STATIC
+    core/src/bench.cpp
     core/src/circuit_breaker.cpp
     core/src/config.cpp
     core/src/git_manager.cpp
@@ -158,4 +159,9 @@ if(BUILD_TESTING)
     add_executable(test_http_sse_bridge tests/test_http_sse_bridge.cpp)
     target_link_libraries(test_http_sse_bridge PRIVATE thermal_core thermal_warnings)
     add_test(NAME http_sse_bridge COMMAND test_http_sse_bridge)
+
+    add_executable(test_bench tests/test_bench.cpp)
+    target_compile_definitions(test_bench PRIVATE THERMAL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_bench PRIVATE thermal_core thermal_warnings)
+    add_test(NAME bench_smoke COMMAND test_bench)
 endif()

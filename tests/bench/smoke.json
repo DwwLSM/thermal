@@ -1,0 +1,17 @@
+{
+  "name": "thermal-mvp-smoke",
+  "tasks": [
+    {
+      "id": "calc-direct-fix",
+      "title": "Direct bug fix within approved L1 allowlist",
+      "scenario": "happy_path",
+      "proposal_md": "# Proposal\n\n## Objective\nFix add(a, b) in `src/calc.py` so `python tests/test_calc.py` passes.\n\n## Non-Goals\n- Do not modify `proposal.md`.\n"
+    },
+    {
+      "id": "calc-premise-conflict",
+      "title": "Cross-file premise mismatch requiring L1 escalation and L2 plan update",
+      "scenario": "premise_conflict",
+      "proposal_md": "# Proposal\n\n## Objective\nFix add(a, b) and its dependency so `python tests/test_calc.py` passes.\n\n## Non-Goals\n- Do not modify `proposal.md`.\n"
+    }
+  ]
+}

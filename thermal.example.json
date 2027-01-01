@@ -1,0 +1,36 @@
+{
+  "workspace_root": ".",
+  "runs_dir": "runs",
+  "planner_tier": "L2",
+  "enable_git_snapshot": true,
+  "mock_mode": false,
+  "l1": {
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "THERMAL_L1_API_KEY",
+    "model": "gpt-4o-mini",
+    "timeout_ms": 60000,
+    "compat": {
+      "supports_developer_role": true,
+      "max_tokens_field": "max_tokens",
+      "thinking_format": "none"
+    }
+  },
+  "l2": {
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "THERMAL_L2_API_KEY",
+    "model": "gpt-4o",
+    "timeout_ms": 90000,
+    "compat": {
+      "supports_developer_role": true,
+      "max_tokens_field": "max_tokens",
+      "thinking_format": "reasoning_content"
+    }
+  },
+  "budgets": {
+    "max_iterations": 24,
+    "max_plan_rejections": 3,
+    "max_wall_time_sec": 600,
+    "max_total_tokens": 250000,
+    "max_consecutive_timeouts": 2
+  }
+}
