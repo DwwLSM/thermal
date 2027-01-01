@@ -5,8 +5,13 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  SessionLoadReply,
+  SessionsReply,
   SessionState,
+  WorkspaceFileReply,
+  WorkspaceGitReply,
   WorkspaceReply,
+  WorkspaceTreeReply,
 } from "./types";
 
 export type { ThermalBackend, VirtualFileEntry } from "./backend";
@@ -50,14 +55,66 @@ export class HttpBackend implements ThermalBackend {
     );
   }
 
+  async getWorkspaceTree(path = ""): Promise<WorkspaceTreeReply> {
+    const q = path ? `?path=${encodeURIComponent(path)}` : "";
+    const res = await fetch(`${this.baseUrl}/api/workspace/tree${q}`);
+    return (await res.json()) as WorkspaceTreeReply;
+  }
+
+  async getWorkspaceFile(path: string): Promise<WorkspaceFileReply> {
+    const res = await fetch(`${this.baseUrl}/api/workspace/file?path=${encodeURIComponent(path)}`);
+    return (await res.json()) as WorkspaceFileReply;
+  }
+
+  async getWorkspaceGit(): Promise<WorkspaceGitReply> {
+    const res = await fetch(`${this.baseUrl}/api/workspace/git`);
+    return (await res.json()) as WorkspaceGitReply;
+  }
+
+  async saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/docs", { doc, content });
+  }
+
+  async listSessions(): Promise<SessionsReply> {
+    const res = await fetch(`${this.baseUrl}/api/sessions`);
+    return (await res.json()) as SessionsReply;
+  }
+
+  async createSession(title?: string): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/sessions", title ? { title } : {});
+  }
+
+  async loadSession(sessionId: string): Promise<SessionLoadReply> {
+    return this.post<SessionLoadReply>("/api/sessions/load", { session_id: sessionId });
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<{ ok: boolean; error?: string }> {
+    return this.post<{ ok: boolean; error?: string }>("/api/sessions/rename", {
+      session_id: sessionId,
+      title,
+    });
+  }
+
+  async deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    return this.post<{ ok: boolean; error?: string }>("/api/sessions/delete", {
+      session_id: sessionId,
+    });
+  }
+
+  async stopRun(): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/stop", {});
+  }
+
   async intentChat(
     message: string,
-    options: { reset?: boolean; generate_proposal?: boolean } = {}
+    options: { reset?: boolean; generate_proposal?: boolean; stream?: boolean; tier?: string } = {}
   ): Promise<ApiReply> {
     return this.post<ApiReply>("/api/intent/chat", {
       message,
       reset: options.reset ?? false,
       generate_proposal: options.generate_proposal ?? false,
+      stream: options.stream ?? false,
+      ...(options.tier ? { tier: options.tier } : {}),
     });
   }
 
@@ -102,6 +159,11 @@ export class HttpBackend implements ThermalBackend {
     this.eventSource = es;
 
     const knownEvents = [
+      "session_meta",
+      "intent_chat_delta",
+      "intent_reasoning_delta",
+      "exec_text_delta",
+      "exec_reasoning_delta",
       "intent_chat_turn",
       "intent_chat_error",
       "proposal_pushed",
@@ -155,7 +217,6 @@ export class HttpBackend implements ThermalBackend {
   }
 }
 
-// Backwards-compatible alias for desktop bridge consumers
 export const ThermalApiClient = HttpBackend;
 
 export function createBackend(): ThermalBackend {

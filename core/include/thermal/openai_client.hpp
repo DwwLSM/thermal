@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,6 +48,11 @@ struct LlmResponse final {
     nlohmann::json raw_response = nlohmann::json::object();
 };
 
+struct StreamCallbacks final {
+    std::function<void(const std::string&)> on_content_delta;
+    std::function<void(const std::string&)> on_reasoning_delta;
+};
+
 struct ParsedEndpointUrl final {
     bool valid{false};
     bool use_ssl{false};
@@ -79,6 +86,14 @@ public:
     [[nodiscard]] LlmResponse chat_complete(
         const EndpointConfig& endpoint,
         const LlmRequest& request) override;
+
+    // Streams chat completions via SSE (`stream: true`), invoking delta callbacks live.
+    // Gracefully handles providers that return standard JSON instead of SSE.
+    [[nodiscard]] LlmResponse chat_complete_stream(
+        const EndpointConfig& endpoint,
+        const LlmRequest& request,
+        const StreamCallbacks& callbacks,
+        const std::atomic<bool>* cancel_flag = nullptr);
 };
 
 }  // namespace thermal

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -37,13 +38,35 @@ struct WorkspaceInfo final {
 struct IntentChatMessage final {
     std::string role;  // "user" or "assistant"
     std::string content;
+    std::string reasoning;
     std::string ts;
 
     nlohmann::json to_json() const;
 };
 
+struct SessionSummary final {
+    std::string id;
+    std::string title;
+    std::string workspace_path;
+    std::string updated_at;
+    std::string phase{"Idle"};
+    std::string tier{"L2"};
+    int message_count{0};
+    std::uint64_t event_count{0};
+
+    nlohmann::json to_json() const;
+};
+
+struct EphemeralStreamFrame final {
+    std::uint64_t id{0};
+    std::string run_id;
+    std::string type;
+    nlohmann::json data;
+};
+
 struct BridgeSessionState final {
     std::string run_id;
+    std::string title{"New Session"};
     PhaseKind phase{PhaseKind::Idle};
     TierKind tier{TierKind::L2};
     bool busy{false};
@@ -97,18 +120,27 @@ public:
 
 private:
     void register_routes();
+    std::filesystem::path runs_root_locked() const;
     void ensure_log_locked();
     void seed_demo_workspace_if_needed_locked();
     void refresh_telemetry_locked();
     void refresh_workspace_info_locked();
     void join_worker_if_finished();
     void launch_or_run(bool async, std::function<void()> task);
+    void push_stream_delta(const std::string& run_id, const std::string& type, nlohmann::json payload);
 
     WorkspaceInfo inspect_workspace(const std::filesystem::path& dir) const;
     std::string summarize_workspace_files(const std::filesystem::path& dir) const;
     std::string capture_git_diff_preview(const std::filesystem::path& dir) const;
+    std::vector<std::string> capture_git_status_lines(const std::filesystem::path& dir) const;
+    std::vector<SessionSummary> list_sessions_locked() const;
 
     // Real & mock phase runners (execute without holding state_mu_ during network/tool I/O).
+    void run_intent_chat_turn(
+        std::string run_id,
+        std::string user_msg,
+        bool generate_proposal,
+        std::string tier_override);
     void run_planning_and_verification(
         std::string run_id,
         std::string proposal_md,
@@ -123,6 +155,16 @@ private:
     nlohmann::json handle_test_config(const nlohmann::json& body);
     nlohmann::json handle_post_workspace(const nlohmann::json& body);
     nlohmann::json handle_browse_workspace(const nlohmann::json& body);
+    nlohmann::json handle_workspace_tree(const std::string& rel_path);
+    nlohmann::json handle_workspace_file(const std::string& rel_path);
+    nlohmann::json handle_workspace_git();
+    nlohmann::json handle_save_docs(const nlohmann::json& body);
+    nlohmann::json handle_list_sessions();
+    nlohmann::json handle_new_session(const nlohmann::json& body);
+    nlohmann::json handle_load_session(const nlohmann::json& body);
+    nlohmann::json handle_rename_session(const nlohmann::json& body);
+    nlohmann::json handle_delete_session(const nlohmann::json& body);
+    nlohmann::json handle_stop_run();
     nlohmann::json handle_intent_chat(const nlohmann::json& body);
     nlohmann::json handle_push_proposal(const nlohmann::json& body);
     nlohmann::json handle_verify_plan(const nlohmann::json& body);
@@ -139,9 +181,13 @@ private:
     std::mutex state_mu_;
     BridgeSessionState session_{};
     std::unique_ptr<JsonlEventLog> active_log_;
+    std::mutex stream_mu_;
+    std::deque<EphemeralStreamFrame> stream_ring_;
+    std::uint64_t next_stream_id_{1};
     std::atomic<int> bound_port_{-1};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> cancel_run_requested_{false};
     std::thread server_thread_;
     std::mutex worker_mu_;
     std::thread worker_thread_;

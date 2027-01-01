@@ -5,6 +5,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 
 #include "thermal/circuit_breaker.hpp"
@@ -53,6 +54,42 @@ void write_text(const std::filesystem::path& p, const std::string& content) {
     out << content;
 }
 
+bool is_safe_session_id(const std::string& id) {
+    if (id.empty() || id.size() > 80) return false;
+    for (char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+PhaseKind parse_phase_kind(const std::string& name) {
+    if (name == "Planning") return PhaseKind::Planning;
+    if (name == "PreFilterCheck") return PhaseKind::PreFilterCheck;
+    if (name == "IntentAudit") return PhaseKind::IntentAudit;
+    if (name == "ExecutingL1") return PhaseKind::ExecutingL1;
+    if (name == "ExecutingL2") return PhaseKind::ExecutingL2;
+    if (name == "Verifying") return PhaseKind::Verifying;
+    if (name == "Completed") return PhaseKind::Completed;
+    if (name == "Escalated") return PhaseKind::Escalated;
+    if (name == "Halted") return PhaseKind::Halted;
+    return PhaseKind::Idle;
+}
+
+std::string derive_title_from_text(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        if (c == '\n' || c == '\r') break;
+        if (c == '#' || c == '`' || c == '*') continue;
+        out.push_back(c);
+        if (out.size() >= 48) break;
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    return out.empty() ? std::string{"New Session"} : out;
+}
+
 void apply_local_cors(const httplib::Request& req, httplib::Response& res) {
     const std::string origin = req.get_header_value("Origin");
     if (origin.rfind("http://127.0.0.1", 0) == 0 || origin.rfind("http://localhost", 0) == 0) {
@@ -69,15 +106,33 @@ nlohmann::json planning_tools_schema() {
         {{"type", "function"},
          {"function",
           {{"name", "read_file"},
-           {"description", "Read a file inside workspace and record its SHA-256 hash."},
+           {"description", "Read a file inside workspace (optionally with start_line/end_line) and record its SHA-256 hash."},
            {"parameters",
             {{"type", "object"},
-             {"properties", {{"path", {{"type", "string"}}}}},
+             {"properties",
+              {{"path", {{"type", "string"}}},
+               {"start_line", {{"type", "integer"}}},
+               {"end_line", {{"type", "integer"}}}}},
              {"required", nlohmann::json::array({"path"})}}}}}},
         {{"type", "function"},
          {"function",
+          {{"name", "list_dir"},
+           {"description", "List files and subdirectories inside workspace."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"path", {{"type", "string"}}}}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "glob"},
+           {"description", "Find files matching a glob pattern (e.g. '**/*.cpp', 'src/*.ts')."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"pattern", {{"type", "string"}}}}},
+             {"required", nlohmann::json::array({"pattern"})}}}}}},
+        {{"type", "function"},
+         {"function",
           {{"name", "search_repo"},
-           {"description", "Search text inside workspace files."},
+           {"description", "Search text inside workspace files (grep)."},
            {"parameters",
             {{"type", "object"},
              {"properties", {{"query", {{"type", "string"}}}, {"path", {{"type", "string"}}}}},
@@ -88,7 +143,7 @@ nlohmann::json planning_tools_schema() {
            {"description", "Run an allowlisted read-only command during Planning."},
            {"parameters",
             {{"type", "object"},
-             {"properties", {{"command", {{"type", "string"}}}}},
+             {"properties", {{"command", {{"type", "string"}}}, {"cwd", {{"type", "string"}}}}},
              {"required", nlohmann::json::array({"command"})}}}}}},
         {{"type", "function"},
          {"function",
@@ -108,15 +163,33 @@ nlohmann::json executing_tools_schema(TierKind tier) {
         {{"type", "function"},
          {"function",
           {{"name", "read_file"},
-           {"description", "Read a file inside workspace (required before edit_file)."},
+           {"description", "Read a file inside workspace (required before edit_file). Supports optional start_line/end_line."},
            {"parameters",
             {{"type", "object"},
-             {"properties", {{"path", {{"type", "string"}}}}},
+             {"properties",
+              {{"path", {{"type", "string"}}},
+               {"start_line", {{"type", "integer"}}},
+               {"end_line", {{"type", "integer"}}}}},
              {"required", nlohmann::json::array({"path"})}}}}}},
         {{"type", "function"},
          {"function",
+          {{"name", "list_dir"},
+           {"description", "List directory entries inside workspace."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"path", {{"type", "string"}}}}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "glob"},
+           {"description", "Find files matching a glob pattern inside workspace."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"pattern", {{"type", "string"}}}}},
+             {"required", nlohmann::json::array({"pattern"})}}}}}},
+        {{"type", "function"},
+         {"function",
           {{"name", "search_repo"},
-           {"description", "Search text inside workspace files."},
+           {"description", "Search text inside workspace files (grep)."},
            {"parameters",
             {{"type", "object"},
              {"properties", {{"query", {{"type", "string"}}}, {"path", {{"type", "string"}}}}},
@@ -124,7 +197,7 @@ nlohmann::json executing_tools_schema(TierKind tier) {
         {{"type", "function"},
          {"function",
           {{"name", "edit_file"},
-           {"description", "Edit an allowlisted file after reading it (old_text+new_text or content)."},
+           {"description", "Edit an allowlisted file after reading it (old_text+new_text or full content). Returns unified diff."},
            {"parameters",
             {{"type", "object"},
              {"properties",
@@ -135,11 +208,24 @@ nlohmann::json executing_tools_schema(TierKind tier) {
              {"required", nlohmann::json::array({"path"})}}}}}},
         {{"type", "function"},
          {"function",
-          {{"name", "run_cmd"},
-           {"description", "Run an allowlisted command inside workspace."},
+          {{"name", "write_file"},
+           {"description", "Create or overwrite an allowlisted file after observing it with read_file."},
            {"parameters",
             {{"type", "object"},
-             {"properties", {{"command", {{"type", "string"}}}}},
+             {"properties",
+              {{"path", {{"type", "string"}}},
+               {"content", {{"type", "string"}}}}},
+             {"required", nlohmann::json::array({"path", "content"})}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "run_cmd"},
+           {"description", "Run an allowlisted command inside workspace (captures stdout, stderr, exit_code)."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"command", {{"type", "string"}}},
+               {"cwd", {{"type", "string"}}},
+               {"timeout_ms", {{"type", "integer"}}}}},
              {"required", nlohmann::json::array({"command"})}}}}}},
     });
     if (tier == TierKind::L1) {
@@ -172,7 +258,6 @@ nlohmann::json executing_tools_schema(TierKind tier) {
 }
 
 std::optional<std::string> extract_proposal_block(const std::string& assistant_text) {
-    // Look for fenced ```markdown ... ``` or ```proposal ... ``` block containing a heading
     const std::vector<std::string> fences = {"```proposal", "```markdown", "```md"};
     for (const auto& f : fences) {
         const auto pos = assistant_text.find(f);
@@ -193,6 +278,32 @@ std::optional<std::string> extract_proposal_block(const std::string& assistant_t
     return std::nullopt;
 }
 
+nlohmann::json compact_tool_data_for_log(const std::string& tool_name, const nlohmann::json& data) {
+    if (!data.is_object()) return data;
+    if (tool_name == "read_file") {
+        std::string content = data.value("content", std::string{});
+        std::string preview = content.size() > 1600 ? (content.substr(0, 1600) + "\n... [truncated]") : content;
+        return nlohmann::json{
+            {"path", data.value("path", std::string{})},
+            {"exists", data.value("exists", false)},
+            {"bytes", data.value("bytes", std::size_t{0})},
+            {"total_lines", data.value("total_lines", std::size_t{0})},
+            {"start_line", data.value("start_line", 1)},
+            {"end_line", data.value("end_line", 0)},
+            {"preview", preview},
+        };
+    }
+    return data;
+}
+
+bool is_binary_content(const std::string& data) {
+    const std::size_t check_len = std::min<std::size_t>(data.size(), 4096);
+    for (std::size_t i = 0; i < check_len; ++i) {
+        if (data[i] == '\0') return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 nlohmann::json WorkspaceInfo::to_json() const {
@@ -206,10 +317,27 @@ nlohmann::json WorkspaceInfo::to_json() const {
 }
 
 nlohmann::json IntentChatMessage::to_json() const {
-    return nlohmann::json{
+    nlohmann::json j{
         {"role", role},
         {"content", content},
         {"ts", ts},
+    };
+    if (!reasoning.empty()) {
+        j["reasoning"] = reasoning;
+    }
+    return j;
+}
+
+nlohmann::json SessionSummary::to_json() const {
+    return nlohmann::json{
+        {"id", id},
+        {"title", title},
+        {"workspace_path", workspace_path},
+        {"updated_at", updated_at},
+        {"phase", phase},
+        {"tier", tier},
+        {"message_count", message_count},
+        {"event_count", event_count},
     };
 }
 
@@ -220,6 +348,7 @@ nlohmann::json BridgeSessionState::to_json() const {
     }
     nlohmann::json j{
         {"run_id", run_id},
+        {"title", title},
         {"phase", std::string(to_string(phase))},
         {"tier", std::string(to_string(tier))},
         {"busy", busy},
@@ -256,7 +385,6 @@ ThermalHttpServer::ThermalHttpServer(
     : config_(std::move(config)),
       user_config_path_(std::move(user_config_path)),
       static_shell_dir_(std::move(static_shell_dir)) {
-    // Load persisted OS user settings (if present) without clobbering explicit CLI overrides.
     const bool had_user_file = std::filesystem::exists(user_config_path_);
     settings_ = UserSettings::load(user_config_path_);
     if (had_user_file) {
@@ -272,6 +400,7 @@ ThermalHttpServer::ThermalHttpServer(
     } else {
         settings_.l1 = config_.l1;
         settings_.l2 = config_.l2;
+        settings_.intent = config_.l2;
         settings_.planner_tier = config_.planner_tier;
         settings_.mock_mode = config_.mock_mode;
         if (!config_.workspace_root.empty()) {
@@ -287,6 +416,28 @@ ThermalHttpServer::ThermalHttpServer(
 
 ThermalHttpServer::~ThermalHttpServer() {
     stop();
+}
+
+std::filesystem::path ThermalHttpServer::runs_root_locked() const {
+    return config_.runs_dir.is_absolute()
+        ? config_.runs_dir
+        : (config_.workspace_root / config_.runs_dir);
+}
+
+void ThermalHttpServer::push_stream_delta(
+    const std::string& run_id,
+    const std::string& type,
+    nlohmann::json payload) {
+    std::lock_guard<std::mutex> lock(stream_mu_);
+    stream_ring_.push_back(EphemeralStreamFrame{
+        next_stream_id_++,
+        run_id,
+        type,
+        std::move(payload),
+    });
+    while (stream_ring_.size() > 512) {
+        stream_ring_.pop_front();
+    }
 }
 
 WorkspaceInfo ThermalHttpServer::inspect_workspace(const std::filesystem::path& dir) const {
@@ -321,7 +472,9 @@ std::string ThermalHttpServer::summarize_workspace_files(const std::filesystem::
     int count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         const auto name = entry.path().filename().string();
-        if (name == ".git" || name == "node_modules" || name == "build" || name == "runs") continue;
+        if (name == ".git" || name == "node_modules" || name == "build" || name == "build-release" || name == "runs") {
+            continue;
+        }
         oss << "- " << name << (entry.is_directory(ec) ? "/" : "") << "\n";
         if (++count >= 40) {
             oss << "- ...\n";
@@ -338,9 +491,29 @@ std::string ThermalHttpServer::capture_git_diff_preview(const std::filesystem::p
     req.command = "git diff HEAD";
     req.working_dir = dir;
     req.timeout = std::chrono::milliseconds(5000);
-    req.max_output_bytes = 16384;
+    req.max_output_bytes = 65536;
     const auto res = runner.run(req, {"git"});
     return res.allowed ? res.stdout_text : std::string{};
+}
+
+std::vector<std::string> ThermalHttpServer::capture_git_status_lines(const std::filesystem::path& dir) const {
+    AllowlistSandbox sb;
+    LocalCommandRunner runner(sb);
+    CommandRequest req{};
+    req.command = "git status --porcelain";
+    req.working_dir = dir;
+    req.timeout = std::chrono::milliseconds(5000);
+    req.max_output_bytes = 16384;
+    const auto res = runner.run(req, {"git"});
+    std::vector<std::string> lines;
+    if (!res.allowed) return lines;
+    std::istringstream iss(res.stdout_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) lines.push_back(std::move(line));
+    }
+    return lines;
 }
 
 void ThermalHttpServer::refresh_workspace_info_locked() {
@@ -348,17 +521,22 @@ void ThermalHttpServer::refresh_workspace_info_locked() {
 }
 
 void ThermalHttpServer::ensure_log_locked() {
-    if (session_.run_id.empty()) {
+    const bool is_new = session_.run_id.empty();
+    if (is_new) {
         session_.run_id = make_session_run_id();
     }
-    const std::filesystem::path runs_root = config_.runs_dir.is_absolute()
-        ? config_.runs_dir
-        : (config_.workspace_root / config_.runs_dir);
+    const auto runs_root = runs_root_locked();
     std::error_code ec;
     std::filesystem::create_directories(runs_root, ec);
     session_.jsonl_log_path = runs_root / (session_.run_id + ".jsonl");
+    const bool file_existed = std::filesystem::exists(session_.jsonl_log_path, ec);
     if (!active_log_ || active_log_->run_id() != session_.run_id) {
         active_log_ = std::make_unique<JsonlEventLog>(session_.jsonl_log_path, session_.run_id);
+        if (!file_existed) {
+            active_log_->append("intent", "session_meta", session_.phase, session_.tier,
+                                {{"title", session_.title},
+                                 {"workspace_path", config_.workspace_root.generic_string()}});
+        }
     }
 }
 
@@ -388,6 +566,63 @@ void ThermalHttpServer::seed_demo_workspace_if_needed_locked() {
                    "assert add(2, 3) == 5\n"
                    "print('OK')\n");
     }
+}
+
+std::vector<SessionSummary> ThermalHttpServer::list_sessions_locked() const {
+    std::vector<SessionSummary> out;
+    const auto runs_root = runs_root_locked();
+    std::error_code ec;
+    if (!std::filesystem::exists(runs_root, ec)) {
+        return out;
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(runs_root, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.path().extension() != ".jsonl") continue;
+        const std::string id = entry.path().stem().string();
+        if (!is_safe_session_id(id)) continue;
+
+        const auto events = JsonlEventLog::read_all(entry.path());
+        SessionSummary sum{};
+        sum.id = id;
+        sum.title = id;
+        sum.workspace_path = config_.workspace_root.generic_string();
+        sum.event_count = events.size();
+
+        for (const auto& ev : events) {
+            sum.updated_at = ev.ts;
+            if (!ev.phase.empty()) sum.phase = ev.phase;
+            if (!ev.tier.empty()) sum.tier = ev.tier;
+            if (ev.type == "session_meta") {
+                if (ev.payload.contains("title") && ev.payload["title"].is_string() &&
+                    !ev.payload["title"].get<std::string>().empty()) {
+                    sum.title = ev.payload["title"].get<std::string>();
+                }
+                if (ev.payload.contains("workspace_path") && ev.payload["workspace_path"].is_string()) {
+                    sum.workspace_path = ev.payload["workspace_path"].get<std::string>();
+                }
+            } else if (ev.type == "intent_chat_turn") {
+                sum.message_count += 2;
+                if (sum.title == id || sum.title == "New Session") {
+                    if (ev.payload.contains("user_message") && ev.payload["user_message"].is_string()) {
+                        sum.title = derive_title_from_text(ev.payload["user_message"].get<std::string>());
+                    }
+                }
+            } else if (ev.type == "proposal_pushed") {
+                if ((sum.title == id || sum.title == "New Session") &&
+                    ev.payload.contains("content") && ev.payload["content"].is_string()) {
+                    sum.title = derive_title_from_text(ev.payload["content"].get<std::string>());
+                }
+            }
+        }
+        out.push_back(std::move(sum));
+    }
+
+    std::sort(out.begin(), out.end(), [](const SessionSummary& a, const SessionSummary& b) {
+        if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;
+        return a.id > b.id;
+    });
+    return out;
 }
 
 void ThermalHttpServer::join_worker_if_finished() {
@@ -448,9 +683,33 @@ nlohmann::json ThermalHttpServer::handle_test_config(const nlohmann::json& body)
         if (body.is_object()) {
             draft.apply_update_json(body);
         }
+        const std::string provider_id = body.is_object() ? body.value("provider_id", std::string{}) : std::string{};
         const std::string tier_sel = body.is_object() ? body.value("tier", std::string{"l2"}) : "l2";
-        target = (tier_sel == "l1" || tier_sel == "L1") ? draft.l1 : draft.l2;
-        target.timeout_ms = std::min(target.timeout_ms, 15000);
+        bool matched_provider = false;
+        if (!provider_id.empty()) {
+            for (const auto& p : draft.providers) {
+                if (p.id == provider_id) {
+                    target.base_url = p.base_url;
+                    target.api_key = p.api_key;
+                    target.api_key_env = p.api_key_env;
+                    target.compat = p.compat;
+                    target.model = body.value("model", p.models.empty() ? std::string{"gpt-4o-mini"} : p.models.front());
+                    target.timeout_ms = 15000;
+                    matched_provider = true;
+                    break;
+                }
+            }
+        }
+        if (!matched_provider) {
+            if (tier_sel == "l1" || tier_sel == "L1") target = draft.resolve_l1_endpoint();
+            else if (tier_sel == "intent") target = draft.resolve_intent_endpoint();
+            else target = draft.resolve_l2_endpoint();
+            if (body.is_object() && body.contains("model") && body["model"].is_string() &&
+                !body["model"].get<std::string>().empty()) {
+                target.model = body["model"].get<std::string>();
+            }
+            target.timeout_ms = std::min(target.timeout_ms, 15000);
+        }
     }
 
     LlmRequest req{};
@@ -531,15 +790,372 @@ nlohmann::json ThermalHttpServer::handle_browse_workspace(const nlohmann::json& 
     return set_reply;
 }
 
-nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body) {
-    const std::string user_msg = body.value("message", std::string{});
-    const bool reset = body.value("reset", false);
-    const bool generate_proposal = body.value("generate_proposal", false);
-
-    if (user_msg.empty() && !generate_proposal) {
-        return nlohmann::json{{"ok", false}, {"error", "Chat 'message' must be non-empty"}};
+nlohmann::json ThermalHttpServer::handle_workspace_tree(const std::string& rel_path) {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
     }
 
+    AllowlistSandbox sb;
+    LocalCommandRunner runner(sb);
+    AtomicToolRuntime tools(ws_root, CommandPolicyConfig{}, runner);
+    auto tr = tools.list_dir(nlohmann::json{{"path", rel_path}});
+    if (!tr.ok) {
+        return nlohmann::json{{"ok", false}, {"error", tr.error}};
+    }
+
+    // Annotate entries with git modified flags if workspace is a git repo
+    std::set<std::string> modified_paths;
+    for (const auto& line : capture_git_status_lines(ws_root)) {
+        if (line.size() > 3) {
+            std::string p = line.substr(3);
+            std::replace(p.begin(), p.end(), '\\', '/');
+            modified_paths.insert(p);
+        }
+    }
+
+    if (tr.data.contains("entries") && tr.data["entries"].is_array()) {
+        for (auto& e : tr.data["entries"]) {
+            const std::string p = e.value("path", std::string{});
+            bool mod = modified_paths.count(p) > 0;
+            if (!mod && e.value("type", std::string{}) == "dir") {
+                const std::string prefix = p + "/";
+                for (const auto& mp : modified_paths) {
+                    if (mp.rfind(prefix, 0) == 0) {
+                        mod = true;
+                        break;
+                    }
+                }
+            }
+            e["modified"] = mod;
+        }
+    }
+
+    return nlohmann::json{
+        {"ok", true},
+        {"path", tr.data.value("path", std::string{"."})},
+        {"entries", tr.data["entries"]},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_workspace_file(const std::string& rel_path) {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
+    }
+    if (rel_path.empty()) {
+        return nlohmann::json{{"ok", false}, {"error", "Query parameter 'path' is required"}};
+    }
+
+    AllowlistSandbox sb;
+    LocalCommandRunner runner(sb);
+    AtomicToolRuntime tools(ws_root, CommandPolicyConfig{}, runner);
+    std::filesystem::path abs_path;
+    auto norm = tools.normalize_workspace_path(rel_path, &abs_path);
+    if (!norm) {
+        return nlohmann::json{{"ok", false}, {"error", "Path escapes workspace root"}};
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(abs_path, ec) || !std::filesystem::is_regular_file(abs_path, ec)) {
+        return nlohmann::json{{"ok", false}, {"error", "File not found: " + *norm}};
+    }
+
+    const auto file_size = std::filesystem::file_size(abs_path, ec);
+    constexpr std::uint64_t kMaxViewBytes = 512 * 1024;
+    std::ifstream in(abs_path, std::ios::binary);
+    if (!in.is_open()) {
+        return nlohmann::json{{"ok", false}, {"error", "Unable to open file"}};
+    }
+
+    std::string content;
+    bool truncated = false;
+    if (file_size > kMaxViewBytes) {
+        content.resize(static_cast<std::size_t>(kMaxViewBytes));
+        in.read(content.data(), static_cast<std::streamsize>(kMaxViewBytes));
+        truncated = true;
+    } else {
+        std::ostringstream oss;
+        oss << in.rdbuf();
+        content = oss.str();
+    }
+
+    if (is_binary_content(content)) {
+        return nlohmann::json{
+            {"ok", true},
+            {"path", *norm},
+            {"bytes", file_size},
+            {"binary", true},
+            {"truncated", false},
+            {"content", ""},
+        };
+    }
+
+    return nlohmann::json{
+        {"ok", true},
+        {"path", *norm},
+        {"bytes", file_size},
+        {"binary", false},
+        {"truncated", truncated},
+        {"content", std::move(content)},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_workspace_git() {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
+    }
+    const auto info = inspect_workspace(ws_root);
+    const auto status_lines = info.is_git_repo ? capture_git_status_lines(ws_root) : std::vector<std::string>{};
+    const auto diff = info.is_git_repo ? capture_git_diff_preview(ws_root) : std::string{};
+    return nlohmann::json{
+        {"ok", true},
+        {"workspace", info.to_json()},
+        {"status_lines", status_lines},
+        {"diff", diff},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_save_docs(const nlohmann::json& body) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (!body.is_object()) {
+        return nlohmann::json{{"ok", false}, {"error", "Invalid JSON payload"}};
+    }
+    const std::string doc = body.value("doc", std::string{});
+    if (!body.contains("content") || !body["content"].is_string()) {
+        return nlohmann::json{{"ok", false}, {"error", "String 'content' is required"}};
+    }
+    const std::string content = body["content"].get<std::string>();
+    if (doc == "proposal") {
+        session_.proposal_md = content;
+        write_text(config_.workspace_root / "proposal.md", content);
+    } else if (doc == "plan") {
+        session_.plan_md = content;
+        write_text(config_.workspace_root / "plan.md", content);
+    } else {
+        return nlohmann::json{{"ok", false}, {"error", "doc must be 'proposal' or 'plan'"}};
+    }
+    return nlohmann::json{{"ok", true}, {"state", session_.to_json()}};
+}
+
+nlohmann::json ThermalHttpServer::handle_list_sessions() {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    auto list = list_sessions_locked();
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& s : list) {
+        arr.push_back(s.to_json());
+    }
+    return nlohmann::json{
+        {"ok", true},
+        {"active_session_id", session_.run_id},
+        {"sessions", std::move(arr)},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_new_session(const nlohmann::json& body) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (session_.busy) {
+        return nlohmann::json{{"ok", false}, {"error", "Stop the active run before starting a new session"}};
+    }
+    session_ = BridgeSessionState{};
+    session_.run_id = make_session_run_id();
+    session_.title = body.is_object() ? body.value("title", std::string{"New Session"}) : "New Session";
+    session_.tier = config_.planner_tier;
+    session_.mock_mode = config_.mock_mode;
+    active_log_.reset();
+    ensure_log_locked();
+    refresh_workspace_info_locked();
+    refresh_telemetry_locked();
+
+    return nlohmann::json{
+        {"ok", true},
+        {"state", session_.to_json()},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_load_session(const nlohmann::json& body) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (session_.busy) {
+        return nlohmann::json{{"ok", false}, {"error", "Stop the active run before switching sessions"}};
+    }
+    const std::string id = body.value("session_id", std::string{});
+    if (!is_safe_session_id(id)) {
+        return nlohmann::json{{"ok", false}, {"error", "Invalid session_id"}};
+    }
+
+    const auto log_path = runs_root_locked() / (id + ".jsonl");
+    if (!std::filesystem::exists(log_path)) {
+        return nlohmann::json{{"ok", false}, {"error", "Session log not found: " + id}};
+    }
+
+    const auto events = JsonlEventLog::read_all(log_path);
+    BridgeSessionState restored{};
+    restored.run_id = id;
+    restored.title = id;
+    restored.jsonl_log_path = log_path;
+    restored.tier = config_.planner_tier;
+    restored.mock_mode = config_.mock_mode;
+
+    for (const auto& ev : events) {
+        if (!ev.phase.empty()) restored.phase = parse_phase_kind(ev.phase);
+        if (ev.tier == "L1") restored.tier = TierKind::L1;
+        else if (ev.tier == "L2") restored.tier = TierKind::L2;
+
+        if (ev.type == "session_meta") {
+            if (ev.payload.contains("title") && ev.payload["title"].is_string()) {
+                restored.title = ev.payload["title"].get<std::string>();
+            }
+        } else if (ev.type == "intent_chat_turn") {
+            if (ev.payload.contains("user_message") && ev.payload["user_message"].is_string()) {
+                restored.intent_messages.push_back(IntentChatMessage{
+                    "user", ev.payload["user_message"].get<std::string>(), "", ev.ts});
+            }
+            if (ev.payload.contains("assistant_reply") && ev.payload["assistant_reply"].is_string()) {
+                restored.intent_messages.push_back(IntentChatMessage{
+                    "assistant",
+                    ev.payload["assistant_reply"].get<std::string>(),
+                    ev.payload.value("reasoning", std::string{}),
+                    ev.ts});
+            }
+            if (ev.payload.contains("proposal_md") && ev.payload["proposal_md"].is_string() &&
+                !ev.payload["proposal_md"].get<std::string>().empty()) {
+                restored.proposal_md = ev.payload["proposal_md"].get<std::string>();
+            }
+        } else if (ev.type == "proposal_pushed") {
+            if (ev.payload.contains("content") && ev.payload["content"].is_string()) {
+                restored.proposal_md = ev.payload["content"].get<std::string>();
+            }
+        } else if (ev.type == "tool_call" &&
+                   (ev.payload.value("tool", std::string{}) == "draft_plan" ||
+                    ev.payload.value("tool", std::string{}) == "update_plan")) {
+            if (ev.payload.contains("plan_md") && ev.payload["plan_md"].is_string()) {
+                restored.plan_md = ev.payload["plan_md"].get<std::string>();
+            }
+        } else if (ev.type == "prefilter_passed" || ev.type == "prefilter_rejected") {
+            PreFilterResult pf{};
+            pf.passed = ev.payload.value("passed", ev.type == "prefilter_passed");
+            if (ev.payload.contains("errors") && ev.payload["errors"].is_array()) {
+                for (const auto& e : ev.payload["errors"]) {
+                    if (e.is_string()) pf.errors.push_back(e.get<std::string>());
+                }
+            }
+            if (ev.payload.contains("allowlist") && ev.payload["allowlist"].is_array()) {
+                for (const auto& a : ev.payload["allowlist"]) {
+                    if (a.is_string()) pf.parsed_plan.allowlist.push_back(a.get<std::string>());
+                }
+            }
+            pf.parsed_plan.acceptance_command = ev.payload.value("acceptance_command", std::string{});
+            restored.prefilter = std::move(pf);
+        } else if (ev.type == "intent_audit_approved" || ev.type == "intent_audit_rejected") {
+            IntentAuditResult ia{};
+            ia.approved = ev.payload.value("approved", ev.type == "intent_audit_approved");
+            ia.summary = ev.payload.value("summary", std::string{});
+            if (ev.payload.contains("violations") && ev.payload["violations"].is_array()) {
+                for (const auto& v : ev.payload["violations"]) {
+                    if (v.is_string()) ia.violations.push_back(v.get<std::string>());
+                }
+            }
+            restored.intent_audit = std::move(ia);
+        } else if (ev.type == "escalated" && ev.payload.contains("data") && ev.payload["data"].is_object()) {
+            const auto& d = ev.payload["data"];
+            EscalationReport rep{};
+            if (d.contains("observed_facts") && d["observed_facts"].is_array()) {
+                for (const auto& f : d["observed_facts"]) {
+                    if (f.is_string()) rep.observed_facts.push_back(f.get<std::string>());
+                }
+            }
+            rep.conflict_point = d.value("conflict_point", std::string{});
+            rep.blocker = d.value("blocker", std::string{});
+            restored.escalation = std::move(rep);
+        }
+    }
+
+    if (restored.proposal_md.empty() && std::filesystem::exists(config_.workspace_root / "proposal.md")) {
+        restored.proposal_md = read_text(config_.workspace_root / "proposal.md");
+    }
+    if (restored.plan_md.empty() && std::filesystem::exists(config_.workspace_root / "plan.md")) {
+        restored.plan_md = read_text(config_.workspace_root / "plan.md");
+    }
+
+    restored.diff_preview = capture_git_diff_preview(config_.workspace_root);
+    session_ = std::move(restored);
+    active_log_ = std::make_unique<JsonlEventLog>(session_.jsonl_log_path, session_.run_id);
+    refresh_workspace_info_locked();
+    refresh_telemetry_locked();
+
+    nlohmann::json ev_arr = nlohmann::json::array();
+    for (const auto& ev : events) {
+        ev_arr.push_back(ev.to_json());
+    }
+    return nlohmann::json{
+        {"ok", true},
+        {"state", session_.to_json()},
+        {"events", std::move(ev_arr)},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_rename_session(const nlohmann::json& body) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const std::string id = body.value("session_id", session_.run_id);
+    const std::string title = body.value("title", std::string{});
+    if (!is_safe_session_id(id) || title.empty()) {
+        return nlohmann::json{{"ok", false}, {"error", "Valid session_id and non-empty title required"}};
+    }
+
+    const auto log_path = runs_root_locked() / (id + ".jsonl");
+    if (!std::filesystem::exists(log_path)) {
+        return nlohmann::json{{"ok", false}, {"error", "Session not found"}};
+    }
+    if (id == session_.run_id) {
+        session_.title = title;
+        ensure_log_locked();
+        active_log_->append("intent", "session_meta", session_.phase, session_.tier,
+                            {{"title", title}, {"workspace_path", config_.workspace_root.generic_string()}});
+    } else {
+        JsonlEventLog log(log_path, id);
+        log.append("intent", "session_meta", PhaseKind::Idle, std::nullopt,
+                   {{"title", title}, {"workspace_path", config_.workspace_root.generic_string()}});
+    }
+    return nlohmann::json{{"ok", true}, {"session_id", id}, {"title", title}};
+}
+
+nlohmann::json ThermalHttpServer::handle_delete_session(const nlohmann::json& body) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const std::string id = body.value("session_id", std::string{});
+    if (!is_safe_session_id(id)) {
+        return nlohmann::json{{"ok", false}, {"error", "Invalid session_id"}};
+    }
+    if (id == session_.run_id && session_.busy) {
+        return nlohmann::json{{"ok", false}, {"error", "Cannot delete an actively running session"}};
+    }
+    const auto log_path = runs_root_locked() / (id + ".jsonl");
+    std::error_code ec;
+    const bool removed = std::filesystem::remove(log_path, ec);
+    if (id == session_.run_id) {
+        active_log_.reset();
+        session_ = BridgeSessionState{};
+        session_.tier = config_.planner_tier;
+        session_.mock_mode = config_.mock_mode;
+        refresh_workspace_info_locked();
+    }
+    return nlohmann::json{{"ok", removed}, {"error", removed ? std::string{} : "Session not found"}};
+}
+
+nlohmann::json ThermalHttpServer::handle_stop_run() {
+    cancel_run_requested_.store(true);
+    std::lock_guard<std::mutex> lock(state_mu_);
+    session_.status_message = "Stopping...";
+    return nlohmann::json{{"ok", true}, {"state", session_.to_json()}};
+}
+
+void ThermalHttpServer::run_intent_chat_turn(
+    std::string run_id,
+    std::string user_msg,
+    bool generate_proposal,
+    std::string tier_override) {
     EndpointConfig endpoint{};
     std::vector<IntentChatMessage> history;
     std::filesystem::path ws_root;
@@ -548,16 +1164,14 @@ nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body)
 
     {
         std::lock_guard<std::mutex> lock(state_mu_);
-        if (reset) {
-            session_.intent_messages.clear();
-        }
-        ensure_log_locked();
-        const std::string effective_msg = user_msg.empty()
-            ? "Synthesize our discussion into a crisp proposal.md with ## Objective, ## Invariants, and ## Non-Goals inside a ```markdown block."
-            : user_msg;
-        session_.intent_messages.push_back(IntentChatMessage{"user", effective_msg, utc_now_iso()});
         history = session_.intent_messages;
-        endpoint = config_.l2;
+        if (tier_override == "L1" || tier_override == "l1") {
+            endpoint = settings_.resolve_l1_endpoint();
+        } else if (tier_override == "L2" || tier_override == "l2") {
+            endpoint = settings_.resolve_l2_endpoint();
+        } else {
+            endpoint = settings_.resolve_intent_endpoint();
+        }
         ws_root = config_.workspace_root;
         current_proposal = session_.proposal_md;
         mock_mode = session_.mock_mode;
@@ -565,6 +1179,7 @@ nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body)
 
     const std::string ws_summary = summarize_workspace_files(ws_root);
     std::string reply_text;
+    std::string reasoning_text;
     std::uint64_t tok_in = 0;
     std::uint64_t tok_out = 0;
     std::int64_t latency_ms = 0;
@@ -577,18 +1192,19 @@ nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body)
             "```markdown\n"
             "# Proposal\n\n"
             "## Objective\n" +
-            history.back().content +
+            user_msg +
             "\n\n## Invariants\n"
             "- Preserve existing public interfaces and passing tests.\n\n"
             "## Non-Goals\n"
             "- Do not modify `proposal.md` or unrelated modules.\n"
             "```";
+        push_stream_delta(run_id, "intent_chat_delta", {{"delta", reply_text}});
         tok_in = 95;
         tok_out = 65;
         latency_ms = 10;
     } else {
         LlmRequest req{};
-        req.max_tokens = 1536;
+        req.max_tokens = 2048;
         req.temperature = 0.2;
         std::string sys_prompt =
             "You are Thermal's Intent collaborator. Help the user scope coding tasks cleanly and concisely.\n"
@@ -610,10 +1226,19 @@ nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body)
                 "", "", nlohmann::json::array()});
         }
 
+        StreamCallbacks cbs{};
+        cbs.on_content_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "intent_chat_delta", {{"delta", d}});
+        };
+        cbs.on_reasoning_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "intent_reasoning_delta", {{"delta", d}});
+        };
+
         OpenAiCompatClient client;
-        const auto resp = client.chat_complete(endpoint, req);
+        const auto resp = client.chat_complete_stream(endpoint, req, cbs, &cancel_run_requested_);
         ok = resp.ok;
         reply_text = resp.content;
+        reasoning_text = resp.reasoning_content;
         tok_in = resp.tokens_in;
         tok_out = resp.tokens_out;
         latency_ms = resp.latency_ms;
@@ -621,35 +1246,101 @@ nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body)
     }
 
     std::lock_guard<std::mutex> lock(state_mu_);
+    session_.busy = false;
     if (!ok) {
+        session_.status_message = error_msg;
         active_log_->append("intent", "intent_chat_error", session_.phase, TierKind::L2,
                             {{"error", error_msg}, {"latency_ms", latency_ms}});
         refresh_telemetry_locked();
-        return nlohmann::json{
-            {"ok", false},
-            {"error", error_msg},
-            {"state", session_.to_json()},
-        };
+        return;
     }
 
-    session_.intent_messages.push_back(IntentChatMessage{"assistant", reply_text, utc_now_iso()});
+    session_.intent_messages.push_back(IntentChatMessage{"assistant", reply_text, reasoning_text, utc_now_iso()});
     bool proposal_updated = false;
     if (auto extracted = extract_proposal_block(reply_text)) {
         session_.proposal_md = *extracted;
+        write_text(config_.workspace_root / "proposal.md", session_.proposal_md);
         proposal_updated = true;
     }
+    session_.status_message = proposal_updated ? "Proposal updated" : "Ready";
 
     active_log_->append("intent", "intent_chat_turn", session_.phase, TierKind::L2,
                         {{"tokens_in", tok_in},
                          {"tokens_out", tok_out},
                          {"latency_ms", latency_ms},
+                         {"model", endpoint.model},
+                         {"user_message", user_msg},
+                         {"assistant_reply", reply_text},
+                         {"reasoning", reasoning_text},
                          {"proposal_updated", proposal_updated},
-                         {"preview", reply_text.substr(0, 200)}});
+                         {"proposal_md", proposal_updated ? session_.proposal_md : std::string{}}});
     refresh_telemetry_locked();
+}
 
+nlohmann::json ThermalHttpServer::handle_intent_chat(const nlohmann::json& body) {
+    const std::string user_msg = body.value("message", std::string{});
+    const bool reset = body.value("reset", false);
+    const bool generate_proposal = body.value("generate_proposal", false);
+    const bool async_stream = body.value("stream", false);
+    const std::string tier_override = body.value("tier", std::string{});
+
+    if (user_msg.empty() && !generate_proposal) {
+        return nlohmann::json{{"ok", false}, {"error", "Chat 'message' must be non-empty"}};
+    }
+
+    std::string run_id;
+    std::string effective_msg;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (session_.busy) {
+            return nlohmann::json{{"ok", false}, {"error", "A run or chat turn is already in progress"}};
+        }
+        cancel_run_requested_.store(false);
+        if (reset) {
+            session_.intent_messages.clear();
+        }
+        ensure_log_locked();
+        effective_msg = user_msg.empty()
+            ? "Synthesize our discussion into a crisp proposal.md with ## Objective, ## Invariants, and ## Non-Goals inside a ```markdown block."
+            : user_msg;
+        if (session_.title == "New Session" || session_.title == session_.run_id) {
+            session_.title = derive_title_from_text(effective_msg);
+            active_log_->append("intent", "session_meta", session_.phase, session_.tier,
+                                {{"title", session_.title},
+                                 {"workspace_path", config_.workspace_root.generic_string()}});
+        }
+        session_.intent_messages.push_back(IntentChatMessage{"user", effective_msg, "", utc_now_iso()});
+        session_.busy = true;
+        session_.status_message = "Thinking...";
+        run_id = session_.run_id;
+    }
+
+    if (async_stream) {
+        launch_or_run(true, [this, run_id, effective_msg, generate_proposal, tier_override]() {
+            run_intent_chat_turn(run_id, effective_msg, generate_proposal, tier_override);
+        });
+        std::lock_guard<std::mutex> lock(state_mu_);
+        return nlohmann::json{{"ok", true}, {"streaming", true}, {"state", session_.to_json()}};
+    }
+
+    run_intent_chat_turn(run_id, effective_msg, generate_proposal, tier_override);
+
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const bool ok = !session_.intent_messages.empty() && session_.intent_messages.back().role == "assistant";
+    if (!ok) {
+        return nlohmann::json{
+            {"ok", false},
+            {"error", session_.status_message},
+            {"state", session_.to_json()},
+        };
+    }
+    const auto& last = session_.intent_messages.back();
+    const bool proposal_updated = !session_.proposal_md.empty() &&
+                                  extract_proposal_block(last.content).has_value();
     return nlohmann::json{
         {"ok", true},
-        {"reply", reply_text},
+        {"reply", last.content},
+        {"reasoning", last.reasoning},
         {"proposal_updated", proposal_updated},
         {"state", session_.to_json()},
     };
@@ -692,7 +1383,7 @@ void ThermalHttpServer::run_planning_and_verification(
         drafted_plan = explicit_plan_md;
         write_text(local_cfg.workspace_root / "plan.md", drafted_plan);
         append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, local_cfg.planner_tier,
-                  {{"tool", "draft_plan"}, {"ok", true}, {"bytes", drafted_plan.size()}});
+                  {{"tool", "draft_plan"}, {"ok", true}, {"bytes", drafted_plan.size()}, {"plan_md", drafted_plan}});
     } else if (mock_mode) {
         (void)conflict_demo;
         drafted_plan =
@@ -702,9 +1393,8 @@ void ThermalHttpServer::run_planning_and_verification(
             "## acceptance_command\npython tests/test_calc.py\n";
         write_text(local_cfg.workspace_root / "plan.md", drafted_plan);
         append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, local_cfg.planner_tier,
-                  {{"tool", "draft_plan"}, {"ok", true}, {"bytes", drafted_plan.size()}});
+                  {{"tool", "draft_plan"}, {"ok", true}, {"bytes", drafted_plan.size()}, {"plan_md", drafted_plan}});
     } else {
-        // Real LLM Planning loop inspecting the actual workspace repo and calling draft_plan
         set_status("Planner inspecting workspace and drafting plan.md...");
         const EndpointConfig& planner_ep =
             local_cfg.planner_tier == TierKind::L2 ? local_cfg.l2 : local_cfg.l1;
@@ -724,13 +1414,13 @@ void ThermalHttpServer::run_planning_and_verification(
                 "user",
                 "[PHASE:PLANNING]\nWorkspace top-level:\n" +
                     summarize_workspace_files(local_cfg.workspace_root) +
-                    "\nInspect files with read_file/search_repo and call draft_plan.\n\n" + proposal_md,
+                    "\nInspect files with read_file/list_dir/glob/search_repo and call draft_plan.\n\n" + proposal_md,
                 "", "", nlohmann::json::array()},
         };
 
         CircuitBreaker cb(local_cfg.budgets);
         bool plan_drafted = false;
-        while (!plan_drafted && !stop_requested_.load()) {
+        while (!plan_drafted && !stop_requested_.load() && !cancel_run_requested_.load()) {
             auto st = cb.check();
             if (st.tripped) {
                 append_ev("execution", "circuit_breaker_halt", PhaseKind::Halted,
@@ -746,13 +1436,27 @@ void ThermalHttpServer::run_planning_and_verification(
             LlmRequest req{};
             req.messages = msgs;
             req.tools = planning_tools_schema();
-            const auto resp = real_client.chat_complete(planner_ep, req);
+
+            StreamCallbacks cbs{};
+            cbs.on_content_delta = [&](const std::string& d) {
+                push_stream_delta(run_id, "exec_text_delta", {{"delta", d}, {"phase", "Planning"}});
+            };
+            cbs.on_reasoning_delta = [&](const std::string& d) {
+                push_stream_delta(run_id, "exec_reasoning_delta", {{"delta", d}, {"phase", "Planning"}});
+            };
+
+            const auto resp = real_client.chat_complete_stream(planner_ep, req, cbs, &cancel_run_requested_);
             cb.record_iteration(resp.tokens_in, resp.tokens_out);
+            nlohmann::json tc_names = nlohmann::json::array();
+            for (const auto& tc : resp.tool_calls) tc_names.push_back(tc.name);
             append_ev("execution", "llm_turn", PhaseKind::Planning, local_cfg.planner_tier,
-                      {{"tokens_in", resp.tokens_in},
+                      {{"model", planner_ep.model},
+                       {"tokens_in", resp.tokens_in},
                        {"tokens_out", resp.tokens_out},
                        {"latency_ms", resp.latency_ms},
-                       {"tool_calls", resp.tool_calls.size()}});
+                       {"content", resp.content},
+                       {"reasoning", resp.reasoning_content},
+                       {"tool_calls", std::move(tc_names)}});
 
             if (!resp.ok) {
                 append_ev("execution", "circuit_breaker_halt", PhaseKind::Halted,
@@ -788,24 +1492,39 @@ void ThermalHttpServer::run_planning_and_verification(
                 if (tc.name == "read_file") {
                     auto tr = tools.read_file(tc.arguments);
                     append_ev("execution", "tool_call", PhaseKind::Planning, local_cfg.planner_tier,
-                              {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
+                              {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments},
+                               {"data", compact_tool_data_for_log("read_file", tr.data)}, {"error", tr.error}});
                     msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "read_file", {}});
-                } else if (tc.name == "search_repo") {
+                } else if (tc.name == "list_dir") {
+                    auto tr = tools.list_dir(tc.arguments);
+                    append_ev("execution", "tool_call", PhaseKind::Planning, local_cfg.planner_tier,
+                              {{"tool", "list_dir"}, {"ok", tr.ok}, {"args", tc.arguments},
+                               {"data", tr.data}, {"error", tr.error}});
+                    msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "list_dir", {}});
+                } else if (tc.name == "glob") {
+                    auto tr = tools.glob_files(tc.arguments);
+                    append_ev("execution", "tool_call", PhaseKind::Planning, local_cfg.planner_tier,
+                              {{"tool", "glob"}, {"ok", tr.ok}, {"args", tc.arguments},
+                               {"data", tr.data}, {"error", tr.error}});
+                    msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "glob", {}});
+                } else if (tc.name == "search_repo" || tc.name == "grep") {
                     auto tr = tools.search_repo(tc.arguments);
                     append_ev("execution", "tool_call", PhaseKind::Planning, local_cfg.planner_tier,
-                              {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
-                    msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "search_repo", {}});
+                              {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments},
+                               {"data", tr.data}, {"error", tr.error}});
+                    msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, tc.name, {}});
                 } else if (tc.name == "run_cmd") {
                     auto tr = tools.run_cmd_planning(planning_tok, tc.arguments);
                     append_ev("execution", tr.ok ? "tool_call" : "tool_blocked", PhaseKind::Planning,
                               local_cfg.planner_tier,
-                              {{"tool", "run_cmd"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
+                              {{"tool", "run_cmd"}, {"ok", tr.ok}, {"args", tc.arguments},
+                               {"data", tr.data}, {"error", tr.error}});
                     msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "run_cmd", {}});
                 } else if (tc.name == "draft_plan") {
                     auto [tr, pf_tok] = tools.draft_plan(std::move(planning_tok), tc.arguments);
-                    append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, local_cfg.planner_tier,
-                              {{"tool", "draft_plan"}, {"ok", tr.ok}, {"error", tr.error}});
                     drafted_plan = read_text(local_cfg.workspace_root / "plan.md");
+                    append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, local_cfg.planner_tier,
+                              {{"tool", "draft_plan"}, {"ok", tr.ok}, {"error", tr.error}, {"plan_md", drafted_plan}});
                     auto pf_res = prefilter.evaluate(drafted_plan);
                     if (!pf_res.passed) {
                         cb.record_plan_rejection();
@@ -834,6 +1553,14 @@ void ThermalHttpServer::run_planning_and_verification(
                         tc.id, tc.name, {}});
                 }
             }
+        }
+        if (cancel_run_requested_.load()) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            session_.phase = PhaseKind::Halted;
+            session_.busy = false;
+            session_.status_message = "Stopped by user.";
+            refresh_telemetry_locked();
+            return;
         }
     }
 
@@ -922,9 +1649,11 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
             auto r1 = tools.read_file({{"path", "src/calc.py"}});
             auto r2 = tools.read_file({{"path", "src/helper.py"}});
             append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
-                      {{"tool", "read_file"}, {"ok", r1.ok}, {"args", {{"path", "src/calc.py"}}}});
+                      {{"tool", "read_file"}, {"ok", r1.ok}, {"args", {{"path", "src/calc.py"}}},
+                       {"data", compact_tool_data_for_log("read_file", r1.data)}});
             append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
-                      {{"tool", "read_file"}, {"ok", r2.ok}, {"args", {{"path", "src/helper.py"}}}});
+                      {{"tool", "read_file"}, {"ok", r2.ok}, {"args", {{"path", "src/helper.py"}}},
+                       {"data", compact_tool_data_for_log("read_file", r2.data)}});
 
             auto hack = tools.edit_file(exec_l1, {{"path", "plan.md"}, {"content", "# hacked"}});
             append_ev("execution", "tool_blocked", PhaseKind::ExecutingL1, TierKind::L1,
@@ -962,7 +1691,8 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
 
         auto rf = tools.read_file({{"path", "src/calc.py"}});
         append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
-                  {{"tool", "read_file"}, {"ok", rf.ok}, {"args", {{"path", "src/calc.py"}}}});
+                  {{"tool", "read_file"}, {"ok", rf.ok}, {"args", {{"path", "src/calc.py"}}},
+                   {"data", compact_tool_data_for_log("read_file", rf.data)}});
         auto ef = tools.edit_file(exec_l1, {
             {"path", "src/calc.py"},
             {"old_text", "return a - b"},
@@ -970,7 +1700,7 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
         });
         append_ev("execution", ef.ok ? "tool_call" : "tool_blocked", PhaseKind::ExecutingL1, TierKind::L1,
                   {{"tool", "edit_file"}, {"ok", ef.ok}, {"error", ef.error},
-                   {"args", {{"path", "src/calc.py"}}}});
+                   {"args", {{"path", "src/calc.py"}}}, {"data", ef.data}});
 
         auto ver_tok = StateMachine::begin_verifying(std::move(exec_l1));
         CommandRequest cmd_req{};
@@ -984,7 +1714,8 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
                   {{"command", cmd_req.command},
                    {"exit_code", cmd_res.exit_code},
                    {"stdout", cmd_res.stdout_text},
-                   {"stderr", cmd_res.stderr_text}});
+                   {"stderr", cmd_res.stderr_text},
+                   {"duration_ms", cmd_res.duration_ms}});
 
         const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
         if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
@@ -994,7 +1725,7 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
             session_.phase = done.kind();
             session_.diff_preview = diff;
             session_.busy = false;
-            session_.status_message = "Completed cleanly on Tier L1 (exit_code=0).";
+            session_.status_message = "Completed cleanly on Tier L1.";
             refresh_telemetry_locked();
         } else {
             auto halted = StateMachine::halt(std::move(ver_tok));
@@ -1004,13 +1735,13 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
             session_.phase = halted.kind();
             session_.diff_preview = diff;
             session_.busy = false;
-            session_.status_message = "Verification failed (exit_code=" + std::to_string(cmd_res.exit_code) + ").";
+            session_.status_message = "Verification failed.";
             refresh_telemetry_locked();
         }
         return;
     }
 
-    // Real L1 execution loop via configured OpenAI-compatible endpoint
+    // Real streaming L1 execution loop
     OpenAiCompatClient real_client;
     CircuitBreaker cb(local_cfg.budgets);
     std::vector<ChatMessage> msgs{
@@ -1020,7 +1751,7 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
                     "", "", nlohmann::json::array()},
     };
 
-    while (!stop_requested_.load()) {
+    while (!stop_requested_.load() && !cancel_run_requested_.load()) {
         auto st = cb.check();
         if (st.tripped) {
             auto halted = StateMachine::halt(std::move(exec_l1));
@@ -1038,13 +1769,27 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
         LlmRequest req{};
         req.messages = msgs;
         req.tools = executing_tools_schema(TierKind::L1);
-        const auto resp = real_client.chat_complete(local_cfg.l1, req);
+
+        StreamCallbacks cbs{};
+        cbs.on_content_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "exec_text_delta", {{"delta", d}, {"phase", "ExecutingL1"}});
+        };
+        cbs.on_reasoning_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "exec_reasoning_delta", {{"delta", d}, {"phase", "ExecutingL1"}});
+        };
+
+        const auto resp = real_client.chat_complete_stream(local_cfg.l1, req, cbs, &cancel_run_requested_);
         cb.record_iteration(resp.tokens_in, resp.tokens_out);
+        nlohmann::json tc_names = nlohmann::json::array();
+        for (const auto& tc : resp.tool_calls) tc_names.push_back(tc.name);
         append_ev("execution", "llm_turn", PhaseKind::ExecutingL1, TierKind::L1,
-                  {{"tokens_in", resp.tokens_in},
+                  {{"model", local_cfg.l1.model},
+                   {"tokens_in", resp.tokens_in},
                    {"tokens_out", resp.tokens_out},
                    {"latency_ms", resp.latency_ms},
-                   {"tool_calls", resp.tool_calls.size()}});
+                   {"content", resp.content},
+                   {"reasoning", resp.reasoning_content},
+                   {"tool_calls", std::move(tc_names)}});
 
         if (!resp.ok) {
             auto halted = StateMachine::halt(std::move(exec_l1));
@@ -1072,7 +1817,8 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
                        {"allowed", cmd_res.allowed},
                        {"exit_code", cmd_res.exit_code},
                        {"stdout", cmd_res.stdout_text},
-                       {"stderr", cmd_res.stderr_text}});
+                       {"stderr", cmd_res.stderr_text},
+                       {"duration_ms", cmd_res.duration_ms}});
 
             const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
             if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
@@ -1083,7 +1829,7 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
                 session_.phase = done.kind();
                 session_.diff_preview = diff;
                 session_.busy = false;
-                session_.status_message = "Completed cleanly on Tier L1 (exit_code=0).";
+                session_.status_message = "Completed cleanly on Tier L1.";
                 refresh_telemetry_locked();
                 return;
             }
@@ -1112,19 +1858,34 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
             if (tc.name == "read_file") {
                 auto tr = tools.read_file(tc.arguments);
                 append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
-                          {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
+                          {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", compact_tool_data_for_log("read_file", tr.data)}, {"error", tr.error}});
                 msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "read_file", {}});
-            } else if (tc.name == "search_repo") {
+            } else if (tc.name == "list_dir") {
+                auto tr = tools.list_dir(tc.arguments);
+                append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
+                          {{"tool", "list_dir"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "list_dir", {}});
+            } else if (tc.name == "glob") {
+                auto tr = tools.glob_files(tc.arguments);
+                append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
+                          {{"tool", "glob"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "glob", {}});
+            } else if (tc.name == "search_repo" || tc.name == "grep") {
                 auto tr = tools.search_repo(tc.arguments);
                 append_ev("execution", "tool_call", PhaseKind::ExecutingL1, TierKind::L1,
-                          {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
-                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "search_repo", {}});
-            } else if (tc.name == "edit_file") {
+                          {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, tc.name, {}});
+            } else if (tc.name == "edit_file" || tc.name == "write_file") {
                 auto tr = tools.edit_file(exec_l1, tc.arguments);
                 append_ev("execution", tr.ok ? "tool_call" : "tool_blocked", PhaseKind::ExecutingL1,
                           TierKind::L1,
-                          {{"tool", "edit_file"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
-                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "edit_file", {}});
+                          {{"tool", tc.name}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, tc.name, {}});
             } else if (tc.name == "run_cmd") {
                 auto tr = tools.run_cmd_executing(exec_l1, tc.arguments);
                 if (tr.ok && tr.data.value("timed_out", false)) cb.record_command_timeout();
@@ -1159,6 +1920,14 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
                     tc.id, tc.name, {}});
             }
         }
+    }
+
+    if (cancel_run_requested_.load()) {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        session_.phase = PhaseKind::Halted;
+        session_.busy = false;
+        session_.status_message = "Stopped by user.";
+        refresh_telemetry_locked();
     }
 }
 
@@ -1209,7 +1978,7 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             {"citations", nlohmann::json::array({"src/helper.py:normalize", "src/calc.py:add"})},
         });
         append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, TierKind::L2,
-                  {{"tool", "update_plan"}, {"ok", upd_res.ok}});
+                  {{"tool", "update_plan"}, {"ok", upd_res.ok}, {"plan_md", updated_plan}});
 
         auto pf_res = prefilter.evaluate(updated_plan);
         if (!pf_res.passed) {
@@ -1242,9 +2011,9 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             {"new_text", "return normalize(a) + normalize(b)"},
         });
         append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
-                  {{"tool", "edit_file"}, {"ok", e1.ok}, {"args", {{"path", "src/helper.py"}}}});
+                  {{"tool", "edit_file"}, {"ok", e1.ok}, {"args", {{"path", "src/helper.py"}}}, {"data", e1.data}});
         append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
-                  {{"tool", "edit_file"}, {"ok", e2.ok}, {"args", {{"path", "src/calc.py"}}}});
+                  {{"tool", "edit_file"}, {"ok", e2.ok}, {"args", {{"path", "src/calc.py"}}}, {"data", e2.data}});
 
         auto ver_tok = StateMachine::begin_verifying(std::move(exec_l2_again));
         CommandRequest cmd_req{};
@@ -1258,7 +2027,8 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
                   {{"command", cmd_req.command},
                    {"exit_code", cmd_res.exit_code},
                    {"stdout", cmd_res.stdout_text},
-                   {"stderr", cmd_res.stderr_text}});
+                   {"stderr", cmd_res.stderr_text},
+                   {"duration_ms", cmd_res.duration_ms}});
 
         const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -1270,7 +2040,7 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             auto done = StateMachine::mark_completed(std::move(ver_tok));
             session_.phase = done.kind();
             active_log_->append("execution", "run_finished", done.kind(), TierKind::L2, {{"exit_code", 0}});
-            session_.status_message = "Completed cleanly on Tier L2 (exit_code=0).";
+            session_.status_message = "Completed cleanly on Tier L2.";
         } else {
             auto halted = StateMachine::halt(std::move(ver_tok));
             session_.phase = halted.kind();
@@ -1283,7 +2053,7 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
         return;
     }
 
-    // Real L2 execution loop
+    // Real streaming L2 execution loop
     OpenAiCompatClient real_client;
     LlmIntentAuditor llm_auditor(real_client, local_cfg.l2);
     CircuitBreaker cb(local_cfg.budgets);
@@ -1298,7 +2068,7 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             "", "", nlohmann::json::array()},
     };
 
-    while (!stop_requested_.load()) {
+    while (!stop_requested_.load() && !cancel_run_requested_.load()) {
         auto st = cb.check();
         if (st.tripped) {
             auto halted = StateMachine::halt(std::move(exec_l2));
@@ -1316,13 +2086,27 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
         LlmRequest req{};
         req.messages = msgs;
         req.tools = executing_tools_schema(TierKind::L2);
-        const auto resp = real_client.chat_complete(local_cfg.l2, req);
+
+        StreamCallbacks cbs{};
+        cbs.on_content_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "exec_text_delta", {{"delta", d}, {"phase", "ExecutingL2"}});
+        };
+        cbs.on_reasoning_delta = [&](const std::string& d) {
+            push_stream_delta(run_id, "exec_reasoning_delta", {{"delta", d}, {"phase", "ExecutingL2"}});
+        };
+
+        const auto resp = real_client.chat_complete_stream(local_cfg.l2, req, cbs, &cancel_run_requested_);
         cb.record_iteration(resp.tokens_in, resp.tokens_out);
+        nlohmann::json tc_names = nlohmann::json::array();
+        for (const auto& tc : resp.tool_calls) tc_names.push_back(tc.name);
         append_ev("execution", "llm_turn", PhaseKind::ExecutingL2, TierKind::L2,
-                  {{"tokens_in", resp.tokens_in},
+                  {{"model", local_cfg.l2.model},
+                   {"tokens_in", resp.tokens_in},
                    {"tokens_out", resp.tokens_out},
                    {"latency_ms", resp.latency_ms},
-                   {"tool_calls", resp.tool_calls.size()}});
+                   {"content", resp.content},
+                   {"reasoning", resp.reasoning_content},
+                   {"tool_calls", std::move(tc_names)}});
 
         if (!resp.ok) {
             auto halted = StateMachine::halt(std::move(exec_l2));
@@ -1348,7 +2132,8 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
                       {{"command", cmd_req.command},
                        {"exit_code", cmd_res.exit_code},
                        {"stdout", cmd_res.stdout_text},
-                       {"stderr", cmd_res.stderr_text}});
+                       {"stderr", cmd_res.stderr_text},
+                       {"duration_ms", cmd_res.duration_ms}});
 
             const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
             if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
@@ -1359,7 +2144,7 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
                 session_.phase = done.kind();
                 session_.diff_preview = diff;
                 session_.busy = false;
-                session_.status_message = "Completed cleanly on Tier L2 (exit_code=0).";
+                session_.status_message = "Completed cleanly on Tier L2.";
                 refresh_telemetry_locked();
                 return;
             }
@@ -1387,30 +2172,46 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             if (tc.name == "read_file") {
                 auto tr = tools.read_file(tc.arguments);
                 append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
-                          {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments}});
+                          {{"tool", "read_file"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", compact_tool_data_for_log("read_file", tr.data)}, {"error", tr.error}});
                 msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "read_file", {}});
-            } else if (tc.name == "search_repo") {
+            } else if (tc.name == "list_dir") {
+                auto tr = tools.list_dir(tc.arguments);
+                append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
+                          {{"tool", "list_dir"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "list_dir", {}});
+            } else if (tc.name == "glob") {
+                auto tr = tools.glob_files(tc.arguments);
+                append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
+                          {{"tool", "glob"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "glob", {}});
+            } else if (tc.name == "search_repo" || tc.name == "grep") {
                 auto tr = tools.search_repo(tc.arguments);
                 append_ev("execution", "tool_call", PhaseKind::ExecutingL2, TierKind::L2,
-                          {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments}});
-                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "search_repo", {}});
-            } else if (tc.name == "edit_file") {
+                          {{"tool", "search_repo"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, tc.name, {}});
+            } else if (tc.name == "edit_file" || tc.name == "write_file") {
                 auto tr = tools.edit_file(exec_l2, tc.arguments);
                 append_ev("execution", tr.ok ? "tool_call" : "tool_blocked", PhaseKind::ExecutingL2,
                           TierKind::L2,
-                          {{"tool", "edit_file"}, {"ok", tr.ok}, {"args", tc.arguments}, {"error", tr.error}});
-                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "edit_file", {}});
+                          {{"tool", tc.name}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
+                msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, tc.name, {}});
             } else if (tc.name == "run_cmd") {
                 auto tr = tools.run_cmd_executing(exec_l2, tc.arguments);
                 append_ev("execution", tr.ok ? "tool_call" : "tool_blocked", PhaseKind::ExecutingL2,
                           TierKind::L2,
-                          {{"tool", "run_cmd"}, {"ok", tr.ok}, {"args", tc.arguments}, {"data", tr.data}, {"error", tr.error}});
+                          {{"tool", "run_cmd"}, {"ok", tr.ok}, {"args", tc.arguments},
+                           {"data", tr.data}, {"error", tr.error}});
                 msgs.push_back(ChatMessage{"tool", tr.to_json().dump(), tc.id, "run_cmd", {}});
             } else if (tc.name == "update_plan") {
                 auto [tr, pf_tok] = tools.update_plan(std::move(exec_l2), tc.arguments);
-                append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, TierKind::L2,
-                          {{"tool", "update_plan"}, {"ok", tr.ok}});
                 const std::string updated_md = read_text(local_cfg.workspace_root / "plan.md");
+                append_ev("execution", "tool_call", PhaseKind::PreFilterCheck, TierKind::L2,
+                          {{"tool", "update_plan"}, {"ok", tr.ok}, {"plan_md", updated_md}});
                 auto pf_res = prefilter.evaluate(updated_md);
                 if (!pf_res.passed) {
                     append_ev("intent", "prefilter_rejected", PhaseKind::PreFilterCheck, TierKind::L2, pf_res.to_json());
@@ -1458,6 +2259,14 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             }
         }
     }
+
+    if (cancel_run_requested_.load()) {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        session_.phase = PhaseKind::Halted;
+        session_.busy = false;
+        session_.status_message = "Stopped by user.";
+        refresh_telemetry_locked();
+    }
 }
 
 nlohmann::json ThermalHttpServer::handle_push_proposal(const nlohmann::json& body) {
@@ -1476,10 +2285,16 @@ nlohmann::json ThermalHttpServer::handle_push_proposal(const nlohmann::json& bod
         if (session_.busy) {
             return nlohmann::json{{"ok", false}, {"error", "A run step is already in progress"}};
         }
+        cancel_run_requested_.store(false);
         const auto saved_chat = session_.intent_messages;
+        const auto saved_title = session_.title;
+        const auto saved_run_id = session_.run_id;
         session_ = BridgeSessionState{};
         session_.intent_messages = saved_chat;
-        session_.run_id = body.value("run_id", make_session_run_id());
+        session_.run_id = body.value("run_id", saved_run_id.empty() ? make_session_run_id() : saved_run_id);
+        session_.title = (saved_title.empty() || saved_title == "New Session")
+            ? derive_title_from_text(content)
+            : saved_title;
         session_.proposal_md = content;
         session_.tier = config_.planner_tier;
         session_.conflict_demo = body.value("conflict_demo", false);
@@ -1501,6 +2316,7 @@ nlohmann::json ThermalHttpServer::handle_push_proposal(const nlohmann::json& bod
 
         active_log_->append("intent", "proposal_pushed", PhaseKind::Planning, session_.tier,
                             {{"bytes", content.size()},
+                             {"content", content},
                              {"conflict_demo", session_.conflict_demo},
                              {"mock_mode", session_.mock_mode}});
         refresh_telemetry_locked();
@@ -1580,6 +2396,7 @@ nlohmann::json ThermalHttpServer::handle_approve_plan(const nlohmann::json& body
         if (session_.busy) {
             return nlohmann::json{{"ok", false}, {"error", "A run step is already in progress"}};
         }
+        cancel_run_requested_.store(false);
         ensure_log_locked();
         if (!session_.prefilter || !session_.prefilter->passed ||
             !session_.intent_audit || !session_.intent_audit->approved) {
@@ -1637,6 +2454,7 @@ nlohmann::json ThermalHttpServer::handle_escalate_l2(const nlohmann::json& body)
         if (session_.busy) {
             return nlohmann::json{{"ok", false}, {"error", "A run step is already in progress"}};
         }
+        cancel_run_requested_.store(false);
         ensure_log_locked();
         session_.phase = PhaseKind::ExecutingL2;
         session_.tier = TierKind::L2;
@@ -1700,7 +2518,7 @@ void ThermalHttpServer::register_routes() {
         nlohmann::json j{
             {"ok", true},
             {"name", "thermal-core"},
-            {"version", "0.1.1"},
+            {"version", "0.2.0"},
             {"bind", "127.0.0.1"},
         };
         res.set_content(j.dump(), "application/json");
@@ -1717,6 +2535,32 @@ void ThermalHttpServer::register_routes() {
     server_.Get("/api/config", [this](const httplib::Request& req, httplib::Response& res) {
         apply_local_cors(req, res);
         res.set_content(handle_get_config().dump(), "application/json");
+    });
+
+    server_.Get("/api/sessions", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        res.set_content(handle_list_sessions().dump(), "application/json");
+    });
+
+    server_.Get("/api/workspace/tree", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        const std::string rel = req.has_param("path") ? req.get_param_value("path") : std::string{};
+        const auto reply = handle_workspace_tree(rel);
+        res.status = reply.value("ok", false) ? 200 : 400;
+        res.set_content(reply.dump(), "application/json");
+    });
+
+    server_.Get("/api/workspace/file", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        const std::string rel = req.has_param("path") ? req.get_param_value("path") : std::string{};
+        const auto reply = handle_workspace_file(rel);
+        res.status = reply.value("ok", false) ? 200 : 400;
+        res.set_content(reply.dump(), "application/json");
+    });
+
+    server_.Get("/api/workspace/git", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        res.set_content(handle_workspace_git().dump(), "application/json");
     });
 
     auto bind_post = [this](const std::string& path, auto handler) {
@@ -1740,7 +2584,6 @@ void ThermalHttpServer::register_routes() {
     };
 
     bind_post("/api/config", [this](const nlohmann::json& b) { return handle_post_config(b); });
-    // /api/config/test always returns HTTP 200 with structured { ok, http_status, error, ... }
     server_.Post("/api/config/test", [this](const httplib::Request& req, httplib::Response& res) {
         apply_local_cors(req, res);
         nlohmann::json body = nlohmann::json::object();
@@ -1760,6 +2603,12 @@ void ThermalHttpServer::register_routes() {
 
     bind_post("/api/workspace", [this](const nlohmann::json& b) { return handle_post_workspace(b); });
     bind_post("/api/workspace/browse", [this](const nlohmann::json& b) { return handle_browse_workspace(b); });
+    bind_post("/api/docs", [this](const nlohmann::json& b) { return handle_save_docs(b); });
+    bind_post("/api/sessions", [this](const nlohmann::json& b) { return handle_new_session(b); });
+    bind_post("/api/sessions/load", [this](const nlohmann::json& b) { return handle_load_session(b); });
+    bind_post("/api/sessions/rename", [this](const nlohmann::json& b) { return handle_rename_session(b); });
+    bind_post("/api/sessions/delete", [this](const nlohmann::json& b) { return handle_delete_session(b); });
+    bind_post("/api/stop", [this](const nlohmann::json&) { return handle_stop_run(); });
     bind_post("/api/intent/chat", [this](const nlohmann::json& b) { return handle_intent_chat(b); });
     bind_post("/api/proposal", [this](const nlohmann::json& b) { return handle_push_proposal(b); });
     bind_post("/api/verify", [this](const nlohmann::json& b) { return handle_verify_plan(b); });
@@ -1768,7 +2617,7 @@ void ThermalHttpServer::register_routes() {
     bind_post("/api/escalate/l2", [this](const nlohmann::json& b) { return handle_escalate_l2(b); });
     bind_post("/api/rollback", [this](const nlohmann::json& b) { return handle_rollback(b); });
 
-    // One-way SSE stream tailing runs/<run_id>.jsonl with clean disconnect handling.
+    // One-way SSE stream tailing runs/<run_id>.jsonl + live ephemeral streaming token deltas.
     server_.Get("/api/events", [this](const httplib::Request& req, httplib::Response& res) {
         apply_local_cors(req, res);
         res.set_header("Cache-Control", "no-cache");
@@ -1786,11 +2635,16 @@ void ThermalHttpServer::register_routes() {
 
         struct TailState {
             std::uint64_t last_seq{0};
+            std::uint64_t last_stream_id{0};
             std::string active_run_id;
             int idle_ticks{0};
         };
         auto tail = std::make_shared<TailState>();
         tail->last_seq = after_seq;
+        {
+            std::lock_guard<std::mutex> lock(stream_mu_);
+            tail->last_stream_id = next_stream_id_ > 0 ? next_stream_id_ - 1 : 0;
+        }
 
         res.set_chunked_content_provider(
             "text/event-stream",
@@ -1814,6 +2668,42 @@ void ThermalHttpServer::register_routes() {
                 }
 
                 bool sent_any = false;
+                // 1. Flush live ephemeral streaming deltas FIRST so deltas always precede final turn events
+                if (!snapshot_only) {
+                    std::vector<EphemeralStreamFrame> deltas;
+                    {
+                        std::lock_guard<std::mutex> lock(stream_mu_);
+                        for (const auto& f : stream_ring_) {
+                            if (f.id > tail->last_stream_id && (f.run_id.empty() || f.run_id == run_id)) {
+                                deltas.push_back(f);
+                            }
+                        }
+                        if (!deltas.empty()) {
+                            tail->last_stream_id = deltas.back().id;
+                        }
+                    }
+                    for (const auto& d : deltas) {
+                        nlohmann::json ev_json{
+                            {"seq", 0},
+                            {"ts", utc_now_iso()},
+                            {"run_id", d.run_id},
+                            {"stream", d.type.rfind("intent_", 0) == 0 ? "intent" : "execution"},
+                            {"type", d.type},
+                            {"phase", d.data.value("phase", std::string{})},
+                            {"tier", ""},
+                            {"payload", d.data},
+                        };
+                        const std::string frame =
+                            "event: " + d.type + "\n" +
+                            "data: " + ev_json.dump() + "\n\n";
+                        if (!sink.write(frame.data(), frame.size())) {
+                            return false;
+                        }
+                        sent_any = true;
+                    }
+                }
+
+                // 2. Flush durable JSONL events
                 if (!log_path.empty() && std::filesystem::exists(log_path)) {
                     const auto events = JsonlEventLog::read_all(log_path);
                     for (const auto& ev : events) {
@@ -1840,14 +2730,14 @@ void ThermalHttpServer::register_routes() {
 
                 if (!sent_any) {
                     ++tail->idle_ticks;
-                    if (tail->idle_ticks >= 20) {
+                    if (tail->idle_ticks >= 30) {
                         tail->idle_ticks = 0;
                         const std::string hb = ": heartbeat\n\n";
                         if (!sink.write(hb.data(), hb.size())) {
                             return false;
                         }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
                 } else {
                     tail->idle_ticks = 0;
                 }
@@ -1911,6 +2801,7 @@ int ThermalHttpServer::serve_blocking_range(
 
 void ThermalHttpServer::stop() {
     stop_requested_.store(true);
+    cancel_run_requested_.store(true);
     server_.stop();
     if (server_thread_.joinable()) {
         server_thread_.join();

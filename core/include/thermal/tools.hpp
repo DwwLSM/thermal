@@ -50,6 +50,14 @@ public:
     // Allowed in Planning & Executing (L1, L2)
     [[nodiscard]] ToolResult read_file(const nlohmann::json& args);
     [[nodiscard]] ToolResult search_repo(const nlohmann::json& args);
+    [[nodiscard]] ToolResult list_dir(const nlohmann::json& args);
+    [[nodiscard]] ToolResult glob_files(const nlohmann::json& args);
+
+    // Compute a line-level unified diff between two text snapshots.
+    [[nodiscard]] static std::string compute_unified_diff(
+        const std::string& path,
+        const std::string& before,
+        const std::string& after);
 
     // Allowed in Planning (read-only allowlist) or Executing (executing allowlist)
     [[nodiscard]] ToolResult run_cmd_planning(

@@ -231,6 +231,67 @@ int main() {
     auto rbj = nlohmann::json::parse(rb_res->body);
     assert(rbj["ok"] == true);
 
+    // 7. Workspace tree, file read, git status/diff, docs save, and multi-session persistence APIs
+    auto tree_res = cli.Get("/api/workspace/tree");
+    assert(tree_res && tree_res->status == 200);
+    auto trj = nlohmann::json::parse(tree_res->body);
+    assert(trj["ok"] == true);
+    assert(trj["entries"].is_array() && !trj["entries"].empty());
+
+    auto file_res = cli.Get("/api/workspace/file?path=src/calc.py");
+    assert(file_res && file_res->status == 200);
+    auto fj = nlohmann::json::parse(file_res->body);
+    assert(fj["ok"] == true);
+    assert(fj["content"].get<std::string>().find("def add") != std::string::npos);
+
+    auto git_res = cli.Get("/api/workspace/git");
+    assert(git_res && git_res->status == 200);
+    auto gj = nlohmann::json::parse(git_res->body);
+    assert(gj["ok"] == true);
+    assert(gj["workspace"]["is_git_repo"] == true);
+
+    auto docs_res = cli.Post(
+        "/api/docs",
+        nlohmann::json{{"doc", "proposal"}, {"content", "# Proposal\n\n## Objective\nEdited in drawer\n"}}.dump(),
+        "application/json");
+    assert(docs_res && docs_res->status == 200);
+    assert(nlohmann::json::parse(docs_res->body)["ok"] == true);
+
+    auto sessions_res = cli.Get("/api/sessions");
+    assert(sessions_res && sessions_res->status == 200);
+    auto sj = nlohmann::json::parse(sessions_res->body);
+    assert(sj["ok"] == true);
+    assert(sj["sessions"].is_array() && !sj["sessions"].empty());
+    const std::string first_sid = sj["sessions"][0]["id"].get<std::string>();
+
+    auto new_sess = cli.Post("/api/sessions", nlohmann::json{{"title", "Second Session"}}.dump(), "application/json");
+    assert(new_sess && new_sess->status == 200);
+    auto nsj = nlohmann::json::parse(new_sess->body);
+    assert(nsj["ok"] == true);
+    const std::string second_sid = nsj["state"]["run_id"].get<std::string>();
+    assert(second_sid != first_sid);
+
+    auto ren_res = cli.Post(
+        "/api/sessions/rename",
+        nlohmann::json{{"session_id", second_sid}, {"title", "Renamed Session"}}.dump(),
+        "application/json");
+    assert(ren_res && ren_res->status == 200);
+
+    auto load_res = cli.Post(
+        "/api/sessions/load",
+        nlohmann::json{{"session_id", first_sid}}.dump(),
+        "application/json");
+    assert(load_res && load_res->status == 200);
+    auto ldj = nlohmann::json::parse(load_res->body);
+    assert(ldj["ok"] == true);
+    assert(ldj["state"]["run_id"] == first_sid);
+
+    auto del_res = cli.Post(
+        "/api/sessions/delete",
+        nlohmann::json{{"session_id", second_sid}}.dump(),
+        "application/json");
+    assert(del_res && del_res->status == 200);
+
     srv.stop();
     llm_srv.stop();
     llm_thread.join();

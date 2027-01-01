@@ -32,7 +32,7 @@
 
 namespace {
 
-constexpr const char* kThermalVersion = "0.1.1";
+constexpr const char* kThermalVersion = "0.2.0";
 
 void print_usage() {
     std::cout

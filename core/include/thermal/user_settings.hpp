@@ -11,9 +11,34 @@
 
 namespace thermal {
 
+struct ProviderProfile final {
+    std::string id;
+    std::string name;
+    std::string preset;  // "deepseek", "openai", "openrouter", "ollama", "vllm", "custom"
+    std::string base_url;
+    std::string api_key;
+    std::string api_key_env;
+    std::vector<std::string> models;
+    int timeout_ms{60000};
+    EndpointCompat compat{};
+};
+
+struct PermissionsSettings final {
+    std::vector<std::string> executing_allowlist;
+    int max_iterations{24};
+    int max_plan_rejections{3};
+    bool auto_rollback{true};
+};
+
 struct UserSettings final {
     EndpointConfig l1{};
     EndpointConfig l2{};
+    EndpointConfig intent{};
+    std::vector<ProviderProfile> providers;
+    std::string intent_provider_id;
+    std::string l1_provider_id;
+    std::string l2_provider_id;
+    PermissionsSettings permissions{};
     TierKind planner_tier{TierKind::L2};
     std::string workspace_path;
     std::vector<std::string> recent_workspaces;
@@ -38,6 +63,11 @@ struct UserSettings final {
 
     void record_recent_workspace(const std::string& normalized_path);
 
+    // Resolve effective endpoint for intent/l1/l2 (honoring provider profile if referenced).
+    [[nodiscard]] EndpointConfig resolve_intent_endpoint() const;
+    [[nodiscard]] EndpointConfig resolve_l1_endpoint() const;
+    [[nodiscard]] EndpointConfig resolve_l2_endpoint() const;
+
     // Build a RunConfig combining defaults + persisted user settings.
     RunConfig to_run_config(const RunConfig& base = RunConfig{}) const;
 
@@ -50,7 +80,6 @@ struct UserSettings final {
 };
 
 // Native OS folder picker (Windows IFileOpenDialog FOS_PICKFOLDERS).
-// Returns std::nullopt if cancelled or unsupported on platform.
 struct FolderBrowseResult final {
     bool supported{false};
     bool selected{false};

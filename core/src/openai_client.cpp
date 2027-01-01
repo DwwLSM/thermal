@@ -1,7 +1,9 @@
 #include "thermal/openai_client.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <map>
 #include <regex>
 
 #include <httplib.h>
@@ -51,6 +53,12 @@ void extract_think_tags(std::string& content, std::string& reasoning) {
     }
     content = trim_whitespace(content);
 }
+
+struct PartialToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_raw;
+};
 
 }  // namespace
 
@@ -185,6 +193,8 @@ LlmResponse OpenAiCompatClient::parse_response_body(
             out.reasoning_content = msg["reasoning_content"].get<std::string>();
         } else if (endpoint.compat.thinking_format == "think_tags") {
             extract_think_tags(out.content, out.reasoning_content);
+        } else if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
+            out.reasoning_content = msg["reasoning_content"].get<std::string>();
         }
 
         if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
@@ -276,6 +286,246 @@ LlmResponse OpenAiCompatClient::chat_complete(
     }
 
     return parse_response_body(endpoint, res->status, res->body, latency_ms);
+}
+
+LlmResponse OpenAiCompatClient::chat_complete_stream(
+    const EndpointConfig& endpoint,
+    const LlmRequest& request,
+    const StreamCallbacks& callbacks,
+    const std::atomic<bool>* cancel_flag) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto parsed_url = parse_url(endpoint.base_url);
+    if (!parsed_url.valid) {
+        LlmResponse err{};
+        err.ok = false;
+        err.error = "Invalid endpoint base_url: " + endpoint.base_url;
+        return err;
+    }
+
+    const std::string path = parsed_url.base_path + "/chat/completions";
+    nlohmann::json body = build_request_body(endpoint, request);
+    body["stream"] = true;
+    const std::string payload = body.dump();
+
+    httplib::Headers headers{
+        {"Accept", "text/event-stream, application/json"},
+    };
+    const std::string api_key = !endpoint.api_key.empty()
+        ? endpoint.api_key
+        : get_env_string(endpoint.api_key_env);
+    if (!api_key.empty()) {
+        headers.emplace("Authorization", "Bearer " + api_key);
+    }
+
+    int captured_status = 0;
+    std::string captured_content_type;
+    std::string raw_buffer;
+    std::string line_buffer;
+    bool is_sse = false;
+    bool saw_sse_chunk = false;
+    bool cancelled = false;
+
+    LlmResponse out{};
+    std::map<int, PartialToolCall> partial_tools;
+
+    auto process_sse_line = [&](const std::string& raw_line) {
+        std::string line = raw_line;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.rfind("data:", 0) != 0) {
+            return;
+        }
+        std::string data = trim_whitespace(std::string_view(line).substr(5));
+        if (data.empty() || data == "[DONE]") {
+            return;
+        }
+        saw_sse_chunk = true;
+        nlohmann::json chunk;
+        try {
+            chunk = nlohmann::json::parse(data);
+        } catch (...) {
+            return;
+        }
+        if (chunk.contains("usage") && chunk["usage"].is_object()) {
+            const auto& u = chunk["usage"];
+            out.tokens_in = u.value("prompt_tokens", out.tokens_in);
+            out.tokens_out = u.value("completion_tokens", out.tokens_out);
+        }
+        if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) {
+            return;
+        }
+        const auto& choice = chunk["choices"][0];
+        if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
+            out.finish_reason = choice["finish_reason"].get<std::string>();
+        }
+        if (!choice.contains("delta") || !choice["delta"].is_object()) {
+            return;
+        }
+        const auto& delta = choice["delta"];
+        if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string()) {
+            const auto r = delta["reasoning_content"].get<std::string>();
+            if (!r.empty()) {
+                out.reasoning_content += r;
+                if (callbacks.on_reasoning_delta) callbacks.on_reasoning_delta(r);
+            }
+        }
+        if (delta.contains("content") && delta["content"].is_string()) {
+            const auto c = delta["content"].get<std::string>();
+            if (!c.empty()) {
+                out.content += c;
+                if (callbacks.on_content_delta) callbacks.on_content_delta(c);
+            }
+        }
+        if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+            for (const auto& tc : delta["tool_calls"]) {
+                const int idx = tc.value("index", 0);
+                auto& entry = partial_tools[idx];
+                if (tc.contains("id") && tc["id"].is_string() && !tc["id"].get<std::string>().empty()) {
+                    entry.id = tc["id"].get<std::string>();
+                }
+                if (tc.contains("function") && tc["function"].is_object()) {
+                    const auto& fn = tc["function"];
+                    if (fn.contains("name") && fn["name"].is_string() && !fn["name"].get<std::string>().empty()) {
+                        entry.name += fn["name"].get<std::string>();
+                    }
+                    if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                        entry.arguments_raw += fn["arguments"].get<std::string>();
+                    }
+                }
+            }
+        }
+    };
+
+    httplib::ResponseHandler resp_handler = [&](const httplib::Response& resp) {
+        captured_status = resp.status;
+        captured_content_type = resp.get_header_value("Content-Type");
+        is_sse = captured_content_type.find("text/event-stream") != std::string::npos;
+        return true;
+    };
+
+    httplib::ContentReceiver content_receiver = [&](const char* data, std::size_t len) {
+        if (cancel_flag && cancel_flag->load()) {
+            cancelled = true;
+            return false;
+        }
+        if (!is_sse && captured_status >= 200 && captured_status < 300) {
+            // Some servers omit text/event-stream header even when sending SSE; sniff first chunk.
+            if (raw_buffer.empty() && len >= 5 && std::string_view(data, len).find("data:") != std::string_view::npos) {
+                is_sse = true;
+            }
+        }
+        if (is_sse && captured_status >= 200 && captured_status < 300) {
+            line_buffer.append(data, len);
+            std::size_t nl = std::string::npos;
+            while ((nl = line_buffer.find('\n')) != std::string::npos) {
+                std::string line = line_buffer.substr(0, nl);
+                line_buffer.erase(0, nl + 1);
+                process_sse_line(line);
+            }
+        } else {
+            raw_buffer.append(data, len);
+        }
+        return true;
+    };
+
+    const int timeout_sec = std::max(1, endpoint.timeout_ms / 1000);
+    httplib::Result res;
+    httplib::Request hreq;
+    hreq.method = "POST";
+    hreq.path = path;
+    hreq.headers = headers;
+    hreq.set_header("Content-Type", "application/json");
+    hreq.body = payload;
+    hreq.response_handler = resp_handler;
+    hreq.content_receiver = [&](const char* data, std::size_t len, std::uint64_t, std::uint64_t) {
+        return content_receiver(data, len);
+    };
+
+    if (parsed_url.use_ssl) {
+        httplib::SSLClient cli(parsed_url.host, parsed_url.port);
+        cli.set_connection_timeout(timeout_sec, 0);
+        cli.set_read_timeout(timeout_sec, 0);
+        cli.set_write_timeout(timeout_sec, 0);
+        res = cli.send(hreq);
+    } else {
+        httplib::Client cli(parsed_url.host, parsed_url.port);
+        cli.set_connection_timeout(timeout_sec, 0);
+        cli.set_read_timeout(timeout_sec, 0);
+        cli.set_write_timeout(timeout_sec, 0);
+        res = cli.send(hreq);
+    }
+
+    const auto finished = std::chrono::steady_clock::now();
+    const auto latency_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count();
+
+    if (cancelled) {
+        out.ok = false;
+        out.http_status = captured_status;
+        out.latency_ms = latency_ms;
+        out.error = "Cancelled by user";
+        return out;
+    }
+
+    if (!res && !saw_sse_chunk) {
+        out.ok = false;
+        out.latency_ms = latency_ms;
+        out.error = "HTTP transport error: " + httplib::to_string(res.error());
+        return out;
+    }
+
+    if (!line_buffer.empty() && is_sse) {
+        process_sse_line(line_buffer);
+    }
+
+    if (!saw_sse_chunk) {
+        const int status = captured_status != 0 ? captured_status : (res ? res->status : 0);
+        const std::string& body_str = !raw_buffer.empty() ? raw_buffer : (res ? res->body : std::string{});
+        auto parsed = parse_response_body(endpoint, status, body_str, latency_ms);
+        if (parsed.ok) {
+            if (!parsed.reasoning_content.empty() && callbacks.on_reasoning_delta) {
+                callbacks.on_reasoning_delta(parsed.reasoning_content);
+            }
+            if (!parsed.content.empty() && callbacks.on_content_delta) {
+                callbacks.on_content_delta(parsed.content);
+            }
+        }
+        return parsed;
+    }
+
+    out.http_status = captured_status;
+    out.latency_ms = latency_ms;
+    if (captured_status < 200 || captured_status >= 300) {
+        out.ok = false;
+        out.error = "HTTP " + std::to_string(captured_status) + ": " + raw_buffer;
+        return out;
+    }
+
+    if (endpoint.compat.thinking_format == "think_tags") {
+        extract_think_tags(out.content, out.reasoning_content);
+    }
+
+    for (auto& [idx, pt] : partial_tools) {
+        (void)idx;
+        if (pt.name.empty()) continue;
+        ToolCallRequest tc{};
+        tc.id = pt.id.empty() ? ("call_" + std::to_string(out.tool_calls.size() + 1)) : pt.id;
+        tc.name = pt.name;
+        if (!pt.arguments_raw.empty()) {
+            try {
+                tc.arguments = nlohmann::json::parse(pt.arguments_raw);
+            } catch (...) {
+                out.ok = false;
+                out.error = "Malformed streamed tool_call JSON arguments for " + pt.name;
+                return out;
+            }
+        }
+        out.tool_calls.push_back(std::move(tc));
+    }
+
+    out.ok = true;
+    return out;
 }
 
 }  // namespace thermal

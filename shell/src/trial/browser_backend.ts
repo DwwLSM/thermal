@@ -9,10 +9,17 @@ import type {
   IntentChatMessage,
   PreFilterState,
   RunTelemetry,
+  SessionLoadReply,
+  SessionsReply,
   SessionState,
+  SessionSummary,
   StreamKind,
+  WorkspaceFileReply,
+  WorkspaceGitReply,
   WorkspaceInfo,
   WorkspaceReply,
+  WorkspaceTreeEntry,
+  WorkspaceTreeReply,
 } from "../types";
 import {
   BrowserToolRuntime,
@@ -1299,6 +1306,119 @@ export class BrowserTrialBackend implements ThermalBackend {
       workspace: this.vfs.name,
       restored: true,
     });
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  async getWorkspaceTree(path = ""): Promise<WorkspaceTreeReply> {
+    const prefix = path.replace(/^\/+|\/+$/g, "");
+    const entries = this.vfs.entries();
+    const seenDirs = new Set<string>();
+    const result: WorkspaceTreeEntry[] = [];
+
+    for (const entry of entries) {
+      const rel = entry.path;
+      if (prefix && !rel.startsWith(prefix + "/")) continue;
+      const remainder = prefix ? rel.slice(prefix.length + 1) : rel;
+      const slash = remainder.indexOf("/");
+      if (slash >= 0) {
+        const dirName = remainder.slice(0, slash);
+        const dirPath = prefix ? `${prefix}/${dirName}` : dirName;
+        if (!seenDirs.has(dirPath)) {
+          seenDirs.add(dirPath);
+          const hasMod = entries.some((e) => e.path.startsWith(dirPath + "/") && e.modified);
+          result.push({ name: dirName, path: dirPath, type: "dir", bytes: 0, modified: hasMod });
+        }
+      } else {
+        result.push({
+          name: remainder,
+          path: rel,
+          type: "file",
+          bytes: entry.bytes,
+          modified: entry.modified,
+        });
+      }
+    }
+
+    result.sort((a, b) => (a.type !== b.type ? (a.type === "dir" ? -1 : 1) : a.name.localeCompare(b.name)));
+    return { ok: true, path: prefix || ".", entries: result };
+  }
+
+  async getWorkspaceFile(path: string): Promise<WorkspaceFileReply> {
+    const content = this.vfs.read(path);
+    if (content === null) {
+      return { ok: false, error: `File not found in VFS: ${path}` };
+    }
+    return { ok: true, path, bytes: content.length, binary: false, truncated: false, content };
+  }
+
+  async getWorkspaceGit(): Promise<WorkspaceGitReply> {
+    const statusLines = this.vfs
+      .entries()
+      .filter((e) => e.modified)
+      .map((e) => ` M ${e.path}`);
+    return {
+      ok: true,
+      workspace: this.workspaceInfo(),
+      status_lines: statusLines,
+      diff: this.vfs.unifiedDiff(),
+    };
+  }
+
+  async saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply> {
+    if (doc === "proposal") {
+      this.proposalMd = content;
+      this.vfs.write("proposal.md", content);
+    } else {
+      this.planMd = content;
+      this.vfs.write("plan.md", content);
+    }
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  async listSessions(): Promise<SessionsReply> {
+    const sum: SessionSummary = {
+      id: this.runId,
+      title: this.vfs.name.replace(/^vfs:\/\//, ""),
+      workspace_path: this.vfs.name,
+      updated_at: new Date().toISOString(),
+      phase: this.phase,
+      tier: this.tier,
+      message_count: this.intentMessages.length,
+      event_count: this.events.length,
+    };
+    return { ok: true, active_session_id: this.runId, sessions: [sum] };
+  }
+
+  async createSession(title?: string): Promise<ApiReply> {
+    this.runId = `trial-${Date.now()}`;
+    this.phase = "Idle";
+    this.planMd = "";
+    this.intentMessages = [];
+    this.prefilter = undefined;
+    this.intentAudit = undefined;
+    this.escalation = undefined;
+    this.events = [];
+    this.seq = 0;
+    this.statusMessage = title ? `Session: ${title}` : "Ready in browser VFS";
+    return { ok: true, state: this.snapshotState() };
+  }
+
+  async loadSession(_sessionId: string): Promise<SessionLoadReply> {
+    return { ok: true, state: this.snapshotState(), events: [...this.events] };
+  }
+
+  async renameSession(_sessionId: string, _title: string): Promise<{ ok: boolean; error?: string }> {
+    return { ok: true };
+  }
+
+  async deleteSession(_sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    await this.createSession();
+    return { ok: true };
+  }
+
+  async stopRun(): Promise<ApiReply> {
+    this.busy = false;
+    this.statusMessage = "Stopped";
     return { ok: true, state: this.snapshotState() };
   }
 

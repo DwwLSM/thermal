@@ -2,6 +2,10 @@ export type StreamKind = "intent" | "execution";
 
 export type LayoutMode = "single" | "split" | "drawer";
 
+export type StageMode = "intent" | "execution";
+
+export type InspectorTab = "files" | "docs" | "trajectory";
+
 export interface EventRecord {
   seq: number;
   ts: string;
@@ -55,10 +59,69 @@ export interface WorkspaceInfo {
   branch: string;
 }
 
+export interface WorkspaceTreeEntry {
+  name: string;
+  path: string;
+  type: "dir" | "file";
+  bytes: number;
+  modified?: boolean;
+}
+
+export interface WorkspaceTreeReply {
+  ok: boolean;
+  path?: string;
+  entries?: WorkspaceTreeEntry[];
+  error?: string;
+}
+
+export interface WorkspaceFileReply {
+  ok: boolean;
+  path?: string;
+  bytes?: number;
+  binary?: boolean;
+  truncated?: boolean;
+  content?: string;
+  error?: string;
+}
+
+export interface WorkspaceGitReply {
+  ok: boolean;
+  workspace?: WorkspaceInfo;
+  status_lines?: string[];
+  diff?: string;
+  error?: string;
+}
+
 export interface IntentChatMessage {
   role: "user" | "assistant";
   content: string;
+  reasoning?: string;
   ts: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  workspace_path: string;
+  updated_at: string;
+  phase: string;
+  tier: string;
+  message_count: number;
+  event_count: number;
+}
+
+export interface SessionsReply {
+  ok: boolean;
+  active_session_id?: string;
+  sessions?: SessionSummary[];
+  error?: string;
+}
+
+export interface SessionLoadReply {
+  ok: boolean;
+  state?: SessionState;
+  events?: EventRecord[];
+  error?: string;
 }
 
 export interface EndpointCompat {
@@ -78,10 +141,37 @@ export interface MaskedEndpointConfig {
   compat: EndpointCompat;
 }
 
+export interface MaskedProviderProfile {
+  id: string;
+  name: string;
+  preset: string;
+  base_url: string;
+  api_key_env: string;
+  has_api_key: boolean;
+  api_key_source: "config" | "env" | "none";
+  api_key_masked: string;
+  models: string[];
+  timeout_ms: number;
+  compat: EndpointCompat;
+}
+
+export interface PermissionsConfig {
+  executing_allowlist: string[];
+  max_iterations: number;
+  max_plan_rejections: number;
+  auto_rollback: boolean;
+}
+
 export interface MaskedUserConfig {
   config_path: string;
   l1: MaskedEndpointConfig;
   l2: MaskedEndpointConfig;
+  intent?: MaskedEndpointConfig;
+  providers?: MaskedProviderProfile[];
+  intent_provider_id?: string;
+  l1_provider_id?: string;
+  l2_provider_id?: string;
+  permissions?: PermissionsConfig;
   planner_tier: "L1" | "L2";
   workspace_path: string;
   recent_workspaces: string[];
@@ -116,6 +206,7 @@ export interface WorkspaceReply {
 
 export interface SessionState {
   run_id: string;
+  title?: string;
   phase: string;
   tier: string;
   busy: boolean;
@@ -141,6 +232,8 @@ export interface ApiReply {
   ok: boolean;
   error?: string;
   reply?: string;
+  reasoning?: string;
+  streaming?: boolean;
   proposal_updated?: boolean;
   state?: SessionState;
 }

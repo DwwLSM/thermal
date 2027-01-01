@@ -4,6 +4,7 @@
 #include <array>
 #include <fstream>
 #include <iomanip>
+#include <regex>
 #include <sstream>
 
 #include <openssl/evp.h>
@@ -24,8 +25,30 @@ std::string read_entire_file(const std::filesystem::path& p, bool& ok) {
     return oss.str();
 }
 
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            if (start < text.size()) {
+                std::string line = text.substr(start);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                lines.push_back(std::move(line));
+            }
+            break;
+        }
+        std::string line = text.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        start = nl + 1;
+    }
+    return lines;
+}
+
 bool should_skip_dir(const std::string& name) {
-    return name == ".git" || name == "build" || name == "node_modules" || name == "runs";
+    return name == ".git" || name == "build" || name == "build-release" ||
+           name == "node_modules" || name == "runs" || name == ".vite";
 }
 
 bool is_protected_proposal(const std::string& rel) {
@@ -34,6 +57,36 @@ bool is_protected_proposal(const std::string& rel) {
 
 bool is_plan_file(const std::string& rel) {
     return rel == "plan.md";
+}
+
+std::regex glob_to_regex(const std::string& pattern) {
+    std::string rx = "^";
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '*') {
+            if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+                ++i;
+                if (i + 1 < pattern.size() && pattern[i + 1] == '/') {
+                    ++i;
+                    rx += "(?:.*/)?";
+                } else {
+                    rx += ".*";
+                }
+            } else {
+                rx += "[^/]*";
+            }
+        } else if (c == '?') {
+            rx += "[^/]";
+        } else if (c == '.' || c == '+' || c == '(' || c == ')' || c == '[' || c == ']' ||
+                   c == '{' || c == '}' || c == '^' || c == '$' || c == '|' || c == '\\') {
+            rx.push_back('\\');
+            rx.push_back(c);
+        } else {
+            rx.push_back(c);
+        }
+    }
+    rx += "$";
+    return std::regex(rx, std::regex::icase);
 }
 
 }  // namespace
@@ -58,6 +111,55 @@ std::string sha256_hex(std::string_view data) {
     oss << std::hex << std::setfill('0');
     for (unsigned int i = 0; i < digest_len; ++i) {
         oss << std::setw(2) << static_cast<unsigned int>(digest[i]);
+    }
+    return oss.str();
+}
+
+std::string AtomicToolRuntime::compute_unified_diff(
+    const std::string& path,
+    const std::string& before,
+    const std::string& after) {
+    if (before == after) return {};
+    const auto a = split_lines(before);
+    const auto b = split_lines(after);
+
+    std::size_t prefix = 0;
+    while (prefix < a.size() && prefix < b.size() && a[prefix] == b[prefix]) {
+        ++prefix;
+    }
+
+    std::size_t suffix = 0;
+    while (suffix + prefix < a.size() && suffix + prefix < b.size() &&
+           a[a.size() - 1 - suffix] == b[b.size() - 1 - suffix]) {
+        ++suffix;
+    }
+
+    const std::size_t ctx = 3;
+    const std::size_t hunk_a_start = prefix > ctx ? prefix - ctx : 0;
+    const std::size_t hunk_b_start = prefix > ctx ? prefix - ctx : 0;
+    const std::size_t hunk_a_end = std::min(a.size(), a.size() - suffix + ctx);
+    const std::size_t hunk_b_end = std::min(b.size(), b.size() - suffix + ctx);
+
+    const std::size_t count_a = hunk_a_end - hunk_a_start;
+    const std::size_t count_b = hunk_b_end - hunk_b_start;
+
+    std::ostringstream oss;
+    oss << "--- a/" << path << "\n";
+    oss << "+++ b/" << path << "\n";
+    oss << "@@ -" << (hunk_a_start + 1) << "," << count_a
+        << " +" << (hunk_b_start + 1) << "," << count_b << " @@\n";
+
+    for (std::size_t i = hunk_a_start; i < prefix; ++i) {
+        oss << " " << a[i] << "\n";
+    }
+    for (std::size_t i = prefix; i < a.size() - suffix; ++i) {
+        oss << "-" << a[i] << "\n";
+    }
+    for (std::size_t i = prefix; i < b.size() - suffix; ++i) {
+        oss << "+" << b[i] << "\n";
+    }
+    for (std::size_t i = a.size() - suffix; i < hunk_a_end; ++i) {
+        oss << " " << a[i] << "\n";
     }
     return oss.str();
 }
@@ -91,7 +193,6 @@ std::optional<std::string> AtomicToolRuntime::normalize_workspace_path(
         ? candidate.lexically_normal()
         : (workspace_root_ / candidate).lexically_normal();
 
-    // If the file or its parent exists, canonicalize to neutralize symlinks; otherwise weakly_canonical.
     std::error_code ec;
     std::filesystem::path resolved = std::filesystem::weakly_canonical(combined, ec);
     if (ec) {
@@ -133,6 +234,7 @@ ToolResult AtomicToolRuntime::read_file(const nlohmann::json& args) {
             {"exists", false},
             {"content", ""},
             {"content_sha256", ""},
+            {"total_lines", 0},
         });
     }
 
@@ -141,20 +243,160 @@ ToolResult AtomicToolRuntime::read_file(const nlohmann::json& args) {
     }
 
     bool ok = false;
-    std::string content = read_entire_file(abs_path, ok);
+    std::string full_content = read_entire_file(abs_path, ok);
     if (!ok) {
         return ToolResult::failure("Failed to read file: " + *norm);
     }
 
-    const std::string hash = sha256_hex(content);
+    // Always hash the full on-disk content for read-before-edit integrity.
+    const std::string hash = sha256_hex(full_content);
     observations_[*norm] = FileObservation{*norm, hash, true};
+
+    const auto all_lines = split_lines(full_content);
+    const std::size_t total_lines = all_lines.size();
+
+    std::string returned_content = full_content;
+    int start_line = 1;
+    int end_line = static_cast<int>(total_lines);
+
+    if (args.contains("start_line") || args.contains("end_line")) {
+        start_line = std::max(1, args.value("start_line", 1));
+        end_line = args.contains("end_line") && args["end_line"].is_number_integer()
+            ? std::min<int>(static_cast<int>(total_lines), std::max(start_line, args["end_line"].get<int>()))
+            : static_cast<int>(total_lines);
+
+        std::ostringstream slice;
+        for (int ln = start_line; ln <= end_line && static_cast<std::size_t>(ln) <= total_lines; ++ln) {
+            slice << all_lines[static_cast<std::size_t>(ln - 1)];
+            if (ln < end_line) slice << "\n";
+        }
+        returned_content = slice.str();
+    }
 
     return ToolResult::success(nlohmann::json{
         {"path", *norm},
         {"exists", true},
-        {"content", content},
+        {"content", returned_content},
         {"content_sha256", hash},
-        {"bytes", content.size()},
+        {"bytes", full_content.size()},
+        {"total_lines", total_lines},
+        {"start_line", start_line},
+        {"end_line", end_line},
+    });
+}
+
+ToolResult AtomicToolRuntime::list_dir(const nlohmann::json& args) {
+    std::filesystem::path dir_path = workspace_root_;
+    std::string rel_base = ".";
+    if (args.is_object() && args.contains("path") && args["path"].is_string()) {
+        const std::string raw = args["path"].get<std::string>();
+        if (!raw.empty() && raw != ".") {
+            std::filesystem::path abs_sub;
+            auto norm = normalize_workspace_path(raw, &abs_sub);
+            if (!norm) {
+                return ToolResult::failure("list_dir 'path' escapes workspace root");
+            }
+            dir_path = abs_sub;
+            rel_base = *norm;
+        }
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(dir_path, ec) || !std::filesystem::is_directory(dir_path, ec)) {
+        return ToolResult::failure("Directory does not exist: " + rel_base);
+    }
+
+    struct EntryInfo {
+        std::string name;
+        std::string path;
+        bool is_dir{false};
+        std::uint64_t bytes{0};
+    };
+    std::vector<EntryInfo> items;
+    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
+        const auto name = entry.path().filename().string();
+        if (entry.is_directory(ec) && should_skip_dir(name)) {
+            continue;
+        }
+        EntryInfo info{};
+        info.name = name;
+        info.path = entry.path().lexically_relative(workspace_root_).generic_string();
+        info.is_dir = entry.is_directory(ec);
+        if (!info.is_dir && entry.is_regular_file(ec)) {
+            info.bytes = entry.file_size(ec);
+        }
+        items.push_back(std::move(info));
+    }
+
+    std::sort(items.begin(), items.end(), [](const EntryInfo& a, const EntryInfo& b) {
+        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+        return a.name < b.name;
+    });
+
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& item : items) {
+        arr.push_back({
+            {"name", item.name},
+            {"path", item.path},
+            {"type", item.is_dir ? "dir" : "file"},
+            {"bytes", item.bytes},
+        });
+    }
+    return ToolResult::success(nlohmann::json{
+        {"path", rel_base},
+        {"entries", std::move(arr)},
+        {"count", items.size()},
+    });
+}
+
+ToolResult AtomicToolRuntime::glob_files(const nlohmann::json& args) {
+    if (!args.is_object() || !args.contains("pattern") || !args["pattern"].is_string()) {
+        return ToolResult::failure("glob requires string argument 'pattern'");
+    }
+    const std::string pattern = args["pattern"].get<std::string>();
+    if (pattern.empty()) {
+        return ToolResult::failure("glob 'pattern' must be non-empty");
+    }
+
+    const std::size_t max_results = std::min<std::size_t>(
+        args.value("max_results", std::size_t{100}), std::size_t{300});
+
+    std::regex rx;
+    try {
+        rx = glob_to_regex(pattern);
+    } catch (const std::exception& ex) {
+        return ToolResult::failure(std::string("Invalid glob pattern: ") + ex.what());
+    }
+
+    nlohmann::json files = nlohmann::json::array();
+    bool truncated = false;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(workspace_root_, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        const auto& entry = *it;
+        if (entry.is_directory(ec)) {
+            if (should_skip_dir(entry.path().filename().string())) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!entry.is_regular_file(ec)) continue;
+
+        const std::string rel = entry.path().lexically_relative(workspace_root_).generic_string();
+        if (std::regex_match(rel, rx)) {
+            if (files.size() >= max_results) {
+                truncated = true;
+                break;
+            }
+            files.push_back(rel);
+        }
+    }
+
+    return ToolResult::success(nlohmann::json{
+        {"pattern", pattern},
+        {"files", std::move(files)},
+        {"truncated", truncated},
     });
 }
 
@@ -263,6 +505,14 @@ ToolResult AtomicToolRuntime::run_cmd_impl(
     CommandRequest req{};
     req.command = args["command"].get<std::string>();
     req.working_dir = workspace_root_;
+    if (args.contains("cwd") && args["cwd"].is_string() && !args["cwd"].get<std::string>().empty()) {
+        std::filesystem::path abs_cwd;
+        auto norm = normalize_workspace_path(args["cwd"].get<std::string>(), &abs_cwd);
+        if (!norm) {
+            return ToolResult::failure("run_cmd 'cwd' escapes workspace root");
+        }
+        req.working_dir = abs_cwd;
+    }
     req.timeout = std::chrono::milliseconds(
         args.value("timeout_ms", command_policy_.default_timeout_ms));
     req.max_output_bytes = command_policy_.max_output_bytes;
@@ -406,6 +656,7 @@ ToolResult AtomicToolRuntime::edit_file_impl(const nlohmann::json& args, TierKin
 
     const bool was_created = !obs.exists;
     const std::string new_hash = sha256_hex(next_content);
+    const std::string diff = compute_unified_diff(*norm, current_content, next_content);
     observations_[*norm] = FileObservation{*norm, new_hash, true};
 
     return ToolResult::success(nlohmann::json{
@@ -413,6 +664,7 @@ ToolResult AtomicToolRuntime::edit_file_impl(const nlohmann::json& args, TierKin
         {"bytes", next_content.size()},
         {"content_sha256", new_hash},
         {"created", was_created},
+        {"diff", diff},
     });
 }
 

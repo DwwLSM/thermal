@@ -3,8 +3,13 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  SessionLoadReply,
+  SessionsReply,
   SessionState,
+  WorkspaceFileReply,
+  WorkspaceGitReply,
   WorkspaceReply,
+  WorkspaceTreeReply,
 } from "./types";
 
 export type BackendMode = "desktop" | "trial";
@@ -25,9 +30,23 @@ export interface ThermalBackend {
   setWorkspace(path: string): Promise<WorkspaceReply>;
   browseWorkspace(initialDir?: string): Promise<WorkspaceReply>;
 
+  // Workspace explorer & git API
+  getWorkspaceTree(path?: string): Promise<WorkspaceTreeReply>;
+  getWorkspaceFile(path: string): Promise<WorkspaceFileReply>;
+  getWorkspaceGit(): Promise<WorkspaceGitReply>;
+  saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply>;
+
+  // Multi-session persistence API
+  listSessions(): Promise<SessionsReply>;
+  createSession(title?: string): Promise<ApiReply>;
+  loadSession(sessionId: string): Promise<SessionLoadReply>;
+  renameSession(sessionId: string, title: string): Promise<{ ok: boolean; error?: string }>;
+  deleteSession(sessionId: string): Promise<{ ok: boolean; error?: string }>;
+  stopRun(): Promise<ApiReply>;
+
   intentChat(
     message: string,
-    options?: { reset?: boolean; generate_proposal?: boolean }
+    options?: { reset?: boolean; generate_proposal?: boolean; stream?: boolean; tier?: string }
   ): Promise<ApiReply>;
 
   pushProposal(
@@ -47,7 +66,7 @@ export interface ThermalBackend {
   ): void;
   disconnectEvents(): void;
 
-  // Optional in-browser VFS inspection & export hooks (implemented by BrowserTrialBackend)
+  // Optional in-browser VFS hooks (trial mode only)
   listFiles?(): Promise<VirtualFileEntry[]>;
   readWorkspaceFile?(path: string): Promise<string | null>;
   writeWorkspaceFile?(path: string, content: string): Promise<void>;

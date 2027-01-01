@@ -1,0 +1,474 @@
+import { escapeHtml } from "../markdown";
+import type {
+  ConfigTestReply,
+  MaskedProviderProfile,
+  MaskedUserConfig,
+  PermissionsConfig,
+  WorkspaceInfo,
+} from "../types";
+
+export type SettingsTab = "models" | "permissions" | "workspace" | "general";
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  preset: string;
+  base_url: string;
+  api_key_env: string;
+  models: string[];
+  supports_developer_role: boolean;
+  max_tokens_field: string;
+  thinking_format: string;
+}
+
+export const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    preset: "deepseek",
+    base_url: "https://api.deepseek.com/v1",
+    api_key_env: "DEEPSEEK_API_KEY",
+    models: ["deepseek-chat", "deepseek-reasoner"],
+    supports_developer_role: false,
+    max_tokens_field: "max_tokens",
+    thinking_format: "reasoning_content",
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    preset: "openai",
+    base_url: "https://api.openai.com/v1",
+    api_key_env: "OPENAI_API_KEY",
+    models: ["gpt-4o-mini", "gpt-4o", "o3-mini"],
+    supports_developer_role: true,
+    max_tokens_field: "max_tokens",
+    thinking_format: "none",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    preset: "openrouter",
+    base_url: "https://openrouter.ai/api/v1",
+    api_key_env: "OPENROUTER_API_KEY",
+    models: ["deepseek/deepseek-chat-v3-0324", "anthropic/claude-3.7-sonnet", "openai/gpt-4o-mini"],
+    supports_developer_role: true,
+    max_tokens_field: "max_tokens",
+    thinking_format: "reasoning_content",
+  },
+  {
+    id: "ollama",
+    name: "Ollama (Local)",
+    preset: "ollama",
+    base_url: "http://127.0.0.1:11434/v1",
+    api_key_env: "",
+    models: ["qwen2.5-coder:14b", "deepseek-r1:14b"],
+    supports_developer_role: false,
+    max_tokens_field: "max_tokens",
+    thinking_format: "think_tags",
+  },
+  {
+    id: "vllm",
+    name: "vLLM (Local)",
+    preset: "vllm",
+    base_url: "http://127.0.0.1:8000/v1",
+    api_key_env: "",
+    models: ["Qwen/Qwen2.5-Coder-32B-Instruct"],
+    supports_developer_role: false,
+    max_tokens_field: "max_tokens",
+    thinking_format: "think_tags",
+  },
+  {
+    id: "custom",
+    name: "Custom OpenAI-Compatible",
+    preset: "custom",
+    base_url: "https://api.example.com/v1",
+    api_key_env: "OPENAI_API_KEY",
+    models: ["custom-model"],
+    supports_developer_role: true,
+    max_tokens_field: "max_tokens",
+    thinking_format: "none",
+  },
+];
+
+export interface EditableProvider extends MaskedProviderProfile {
+  draft_api_key?: string;
+  clear_api_key?: boolean;
+}
+
+export interface SettingsDraft {
+  providers: EditableProvider[];
+  selectedProviderId: string;
+  intentProviderId: string;
+  intentModel: string;
+  l1ProviderId: string;
+  l1Model: string;
+  l2ProviderId: string;
+  l2Model: string;
+  plannerTier: "L1" | "L2";
+  permissions: PermissionsConfig;
+  workspacePath: string;
+  mockMode: boolean;
+}
+
+export function buildSettingsDraft(cfg: MaskedUserConfig): SettingsDraft {
+  const existing = cfg.providers && cfg.providers.length > 0
+    ? cfg.providers.map((p) => ({ ...p, models: [...p.models], compat: { ...p.compat } }))
+    : [
+        {
+          id: "default",
+          name: "Configured Endpoint",
+          preset: "custom",
+          base_url: cfg.l2.base_url,
+          api_key_env: cfg.l2.api_key_env,
+          has_api_key: cfg.l2.has_api_key,
+          api_key_source: cfg.l2.api_key_source,
+          api_key_masked: cfg.l2.api_key_masked,
+          models: Array.from(new Set([cfg.l1.model, cfg.l2.model].filter(Boolean))),
+          timeout_ms: cfg.l2.timeout_ms,
+          compat: { ...cfg.l2.compat },
+        },
+      ];
+
+  const firstId = existing[0]?.id ?? "deepseek";
+  return {
+    providers: existing,
+    selectedProviderId: cfg.l2_provider_id || firstId,
+    intentProviderId: cfg.intent_provider_id || "",
+    intentModel: cfg.intent?.model || cfg.l2.model,
+    l1ProviderId: cfg.l1_provider_id || "",
+    l1Model: cfg.l1.model,
+    l2ProviderId: cfg.l2_provider_id || "",
+    l2Model: cfg.l2.model,
+    plannerTier: cfg.planner_tier,
+    permissions: {
+      executing_allowlist: [...(cfg.permissions?.executing_allowlist ?? [
+        "cmake", "ctest", "ninja", "git status", "git diff", "git log", "pnpm", "npm", "node", "python",
+      ])],
+      max_iterations: cfg.permissions?.max_iterations ?? 24,
+      max_plan_rejections: cfg.permissions?.max_plan_rejections ?? 3,
+      auto_rollback: cfg.permissions?.auto_rollback ?? true,
+    },
+    workspacePath: cfg.workspace_path,
+    mockMode: cfg.mock_mode,
+  };
+}
+
+export function renderSettingsModal(params: {
+  open: boolean;
+  tab: SettingsTab;
+  draft: SettingsDraft;
+  config: MaskedUserConfig | null;
+  workspace: WorkspaceInfo | null;
+  testResult: ConfigTestReply | null;
+  testing: boolean;
+  saving: boolean;
+  isTrial: boolean;
+}): string {
+  if (!params.open) return "";
+  const { tab, draft, config, workspace, testResult, testing, saving, isTrial } = params;
+  const activeProv =
+    draft.providers.find((p) => p.id === draft.selectedProviderId) ?? draft.providers[0];
+
+  let bodyHtml = "";
+  if (tab === "models") {
+    const providerPills = draft.providers
+      .map(
+        (p) =>
+          `<button type="button" class="provider-pill ${p.id === activeProv?.id ? "active" : ""}" data-select-provider="${escapeHtml(p.id)}">` +
+          `<span class="phase-dot ${p.has_api_key || p.preset === "ollama" || p.preset === "vllm" ? "success" : ""}"></span>` +
+          `${escapeHtml(p.name || p.id)}</button>`
+      )
+      .join("");
+
+    const presetOptions = PROVIDER_PRESETS.map(
+      (pr) => `<option value="${escapeHtml(pr.preset)}">+ Add ${escapeHtml(pr.name)}</option>`
+    ).join("");
+
+    const providerSelectOpts = (selected: string) =>
+      `<option value="">(Direct / Default)</option>` +
+      draft.providers
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.id)}" ${p.id === selected ? "selected" : ""}>${escapeHtml(p.name || p.id)}</option>`
+        )
+        .join("");
+
+    const keyStatus = activeProv?.draft_api_key
+      ? "New key pending save"
+      : activeProv?.has_api_key
+        ? `Saved (${activeProv.api_key_masked || "configured"})`
+        : "Not set";
+
+    bodyHtml = `
+      <div class="field-group">
+        <div class="field-label">
+          <span>OpenAI-Compatible Providers</span>
+          <select class="tier-select" id="add-provider-preset">
+            <option value="">+ Add Provider Preset…</option>
+            ${presetOptions}
+          </select>
+        </div>
+        <div class="provider-pills">${providerPills}</div>
+      </div>
+
+      ${
+        activeProv
+          ? `<div class="settings-card">
+              <div class="field-row-2">
+                <div class="field-group">
+                  <label class="field-label">Provider Name</label>
+                  <input class="field-input" id="prov-name" value="${escapeHtml(activeProv.name)}" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Base URL</label>
+                  <input class="field-input" id="prov-url" value="${escapeHtml(activeProv.base_url)}" placeholder="https://api.deepseek.com/v1" />
+                </div>
+              </div>
+
+              <div class="field-row-2">
+                <div class="field-group">
+                  <label class="field-label">
+                    <span>API Key</span>
+                    <span style="color:var(--text-muted);font-size:11px">${escapeHtml(keyStatus)}</span>
+                  </label>
+                  <input class="field-input" id="prov-key" type="password" value="${escapeHtml(activeProv.draft_api_key ?? "")}" placeholder="${activeProv.has_api_key ? "Leave blank to keep saved key" : "sk-..."}" autocomplete="off" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Models (comma-separated)</label>
+                  <input class="field-input" id="prov-models" value="${escapeHtml(activeProv.models.join(", "))}" placeholder="deepseek-chat, deepseek-reasoner" />
+                </div>
+              </div>
+
+              <div class="field-row-3">
+                <div class="field-group">
+                  <label class="field-label">Thinking Format</label>
+                  <select class="field-select" id="prov-thinking">
+                    <option value="none" ${activeProv.compat.thinking_format === "none" ? "selected" : ""}>none</option>
+                    <option value="reasoning_content" ${activeProv.compat.thinking_format === "reasoning_content" ? "selected" : ""}>reasoning_content (DeepSeek)</option>
+                    <option value="think_tags" ${activeProv.compat.thinking_format === "think_tags" ? "selected" : ""}>&lt;think&gt; tags</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Max Tokens Field</label>
+                  <select class="field-select" id="prov-maxtokens">
+                    <option value="max_tokens" ${activeProv.compat.max_tokens_field === "max_tokens" ? "selected" : ""}>max_tokens</option>
+                    <option value="max_completion_tokens" ${activeProv.compat.max_tokens_field === "max_completion_tokens" ? "selected" : ""}>max_completion_tokens</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Developer Role</label>
+                  <select class="field-select" id="prov-devrole">
+                    <option value="true" ${activeProv.compat.supports_developer_role ? "selected" : ""}>Supported (developer)</option>
+                    <option value="false" ${!activeProv.compat.supports_developer_role ? "selected" : ""}>Fallback to system</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-test-conn" ${testing ? "disabled" : ""}>
+                    ${testing ? "Testing…" : "Test Connection"}
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-apply-all-roles">
+                    Use for All Roles
+                  </button>
+                </div>
+                ${
+                  draft.providers.length > 1
+                    ? `<button type="button" class="btn btn-danger btn-sm" id="btn-remove-provider">Remove</button>`
+                    : ""
+                }
+              </div>
+
+              ${
+                testResult
+                  ? `<div class="test-result ${testResult.ok ? "ok" : "err"}">${
+                      testResult.ok
+                        ? `✓ Connected (${testResult.http_status}, ${testResult.latency_ms}ms) · ${escapeHtml(testResult.model)}`
+                        : `✕ Failed (HTTP ${testResult.http_status}): ${escapeHtml(testResult.error ?? "Connection error")}`
+                    }</div>`
+                  : ""
+              }
+            </div>`
+          : ""
+      }
+
+      <div class="settings-card">
+        <div class="section-label">Active Tier &amp; Role Assignments</div>
+        <div class="field-row-2">
+          <div class="field-group">
+            <label class="field-label">Intent Chat Provider</label>
+            <select class="field-select" id="role-intent-prov">${providerSelectOpts(draft.intentProviderId)}</select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Intent Model</label>
+            <input class="field-input" id="role-intent-model" value="${escapeHtml(draft.intentModel)}" />
+          </div>
+        </div>
+        <div class="field-row-2">
+          <div class="field-group">
+            <label class="field-label">Tier L1 (Fast Executor) Provider</label>
+            <select class="field-select" id="role-l1-prov">${providerSelectOpts(draft.l1ProviderId)}</select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Tier L1 Model</label>
+            <input class="field-input" id="role-l1-model" value="${escapeHtml(draft.l1Model)}" />
+          </div>
+        </div>
+        <div class="field-row-2">
+          <div class="field-group">
+            <label class="field-label">Tier L2 (Planner &amp; Escalation) Provider</label>
+            <select class="field-select" id="role-l2-prov">${providerSelectOpts(draft.l2ProviderId)}</select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Tier L2 Model</label>
+            <input class="field-input" id="role-l2-model" value="${escapeHtml(draft.l2Model)}" />
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (tab === "permissions") {
+    const chips = draft.permissions.executing_allowlist
+      .map(
+        (cmd, idx) =>
+          `<span class="allow-chip"><span>${escapeHtml(cmd)}</span><button type="button" data-remove-allow="${idx}">×</button></span>`
+      )
+      .join("");
+
+    bodyHtml = `
+      <div class="settings-card">
+        <div class="section-label">Command Allowlist (Executing Phase)</div>
+        <div class="workflow-desc">Only commands matching these prefixes may run via <code>run_cmd</code>. Shell chaining (<code>; | &amp; &gt;</code>) is physically blocked by <code>thermal-core</code>.</div>
+        <div class="allowlist-chips">${chips}</div>
+        <div style="display:flex;gap:8px">
+          <input class="field-input" id="new-allow-cmd" placeholder="Add allowed command prefix (e.g. cargo test, pytest)…" />
+          <button type="button" class="btn btn-ghost" id="btn-add-allow">Add</button>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="section-label">Circuit Breaker &amp; Safety Gates</div>
+        <div class="field-row-2">
+          <div class="field-group">
+            <label class="field-label">Max Iterations per Run</label>
+            <input class="field-input" type="number" min="2" max="200" id="perm-max-iter" value="${draft.permissions.max_iterations}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">Max Plan Rejections</label>
+            <input class="field-input" type="number" min="1" max="20" id="perm-max-rej" value="${draft.permissions.max_plan_rejections}" />
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="perm-auto-rollback" ${draft.permissions.auto_rollback ? "checked" : ""} />
+          <span>Auto-preserve Git diff artifact &amp; enable clean rollback on circuit-breaker halt</span>
+        </label>
+      </div>
+    `;
+  } else if (tab === "workspace") {
+    const recents = (config?.recent_workspaces ?? [])
+      .map(
+        (wp) =>
+          `<button type="button" class="popover-item" data-pick-recent="${escapeHtml(wp)}"><span class="popover-cmd">${escapeHtml(wp)}</span><span class="popover-desc">Switch</span></button>`
+      )
+      .join("");
+
+    bodyHtml = `
+      <div class="settings-card">
+        <div class="section-label">Active Local Workspace</div>
+        <div style="display:flex;gap:8px">
+          <input class="field-input" id="ws-path-input" value="${escapeHtml(draft.workspacePath)}" placeholder="C:/path/to/project" />
+          <button type="button" class="btn btn-ghost" id="btn-ws-browse">Browse…</button>
+          <button type="button" class="btn btn-primary" id="btn-ws-apply">Open</button>
+        </div>
+        ${
+          workspace
+            ? `<div style="font-size:12px;color:var(--text-secondary);display:flex;gap:12px;flex-wrap:wrap">
+                <span>Exists: <strong>${workspace.exists ? "Yes" : "No"}</strong></span>
+                <span>Git Repo: <strong>${workspace.is_git_repo ? "Yes" : "No"}</strong></span>
+                ${workspace.branch ? `<span>Branch: <code>${escapeHtml(workspace.branch)}</code></span>` : ""}
+                <span>Status: <strong>${workspace.is_clean ? "Clean" : "Modified"}</strong></span>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        recents
+          ? `<div class="settings-card">
+              <div class="section-label">Recent Workspaces</div>
+              <div>${recents}</div>
+            </div>`
+          : ""
+      }
+    `;
+  } else {
+    bodyHtml = `
+      <div class="settings-card">
+        <div class="section-label">Planner &amp; Execution Defaults</div>
+        <div class="field-group">
+          <label class="field-label">Default Planner Tier</label>
+          <select class="field-select" id="gen-planner-tier">
+            <option value="L2" ${draft.plannerTier === "L2" ? "selected" : ""}>Tier L2 (Recommended — minimizes plan churn)</option>
+            <option value="L1" ${draft.plannerTier === "L1" ? "selected" : ""}>Tier L1 (Fast / Benchmark)</option>
+          </select>
+        </div>
+        ${
+          isTrial
+            ? `<label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                <input type="checkbox" id="gen-mock-mode" ${draft.mockMode ? "checked" : ""} />
+                <span>Offline Demo Mode (zero API key simulation in browser VFS)</span>
+              </label>
+              <div style="font-size:12px;color:var(--text-muted)">API keys in Web Trial stay strictly in browser <code>sessionStorage</code> and call your configured endpoint directly.</div>`
+            : `<div style="font-size:12px;color:var(--text-muted)">Settings are stored outside your Git repository at <code>${escapeHtml(config?.config_path ?? "OS user config dir")}</code>. API keys are masked on read.</div>`
+        }
+      </div>
+
+      <div class="settings-card">
+        <div class="section-label">Keyboard Shortcuts</div>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;font-size:12.5px;color:var(--text-secondary)">
+          <span>Command Palette</span><span class="kbd">Ctrl / ⌘ K</span>
+          <span>Toggle Left Sidebar</span><span class="kbd">Ctrl / ⌘ B</span>
+          <span>Toggle Right Inspector Drawer</span><span class="kbd">Ctrl / ⌘ I</span>
+          <span>Send Message</span><span class="kbd">Enter</span>
+          <span>New Line in Composer</span><span class="kbd">Shift + Enter</span>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="modal-backdrop" id="settings-backdrop">
+      <div class="settings-modal" role="dialog" aria-modal="true" aria-label="Settings">
+        <nav class="settings-nav">
+          <div class="settings-nav-title">Settings</div>
+          <button type="button" class="settings-nav-btn ${tab === "models" ? "active" : ""}" data-settings-tab="models">Models &amp; Providers</button>
+          <button type="button" class="settings-nav-btn ${tab === "permissions" ? "active" : ""}" data-settings-tab="permissions">Permissions &amp; Gates</button>
+          <button type="button" class="settings-nav-btn ${tab === "workspace" ? "active" : ""}" data-settings-tab="workspace">Workspace</button>
+          <button type="button" class="settings-nav-btn ${tab === "general" ? "active" : ""}" data-settings-tab="general">General</button>
+        </nav>
+        <div class="settings-main">
+          <div class="settings-head">
+            <h3>${
+              tab === "models"
+                ? "Models & Providers"
+                : tab === "permissions"
+                  ? "Permissions & Gates"
+                  : tab === "workspace"
+                    ? "Workspace"
+                    : "General"
+            }</h3>
+            <button type="button" class="icon-btn" id="btn-close-settings" title="Close">✕</button>
+          </div>
+          <div class="settings-content">${bodyHtml}</div>
+          <div class="settings-footer">
+            <span class="settings-footer-path" title="${escapeHtml(config?.config_path ?? "")}">${escapeHtml(config?.config_path ?? "")}</span>
+            <div class="settings-footer-actions">
+              <button type="button" class="btn btn-ghost" id="btn-cancel-settings">Cancel</button>
+              <button type="button" class="btn btn-primary" id="btn-save-settings" ${saving ? "disabled" : ""}>${saving ? "Saving…" : "Save Changes"}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}

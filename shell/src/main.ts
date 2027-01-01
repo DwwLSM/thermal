@@ -1,1310 +1,1360 @@
 import "./styles.css";
-import { createBackend, type ThermalBackend, type VirtualFileEntry } from "./client";
+
+import { createBackend, type ThermalBackend } from "./client";
+import { type InspectorState, renderInspectorDrawer } from "./components/inspector";
+import { type PaletteCommand, renderCommandPalette } from "./components/palette";
+import {
+  buildSettingsDraft,
+  PROVIDER_PRESETS,
+  renderSettingsModal,
+  type SettingsDraft,
+  type SettingsTab,
+} from "./components/settings";
+import { renderSidebar } from "./components/sidebar";
+import {
+  type PopoverOption,
+  renderMainStage,
+  type StreamingOverlay,
+} from "./components/stage";
 import type {
   ConfigTestReply,
   EventRecord,
+  InspectorTab,
   LayoutMode,
   MaskedUserConfig,
   SessionState,
-  StreamKind,
-  WorkspaceInfo,
+  SessionSummary,
+  StageMode,
 } from "./types";
 
-const DESKTOP_DOWNLOAD_URL = "https://dwwlsm.github.io/thermal/#download";
-
-const DEFAULT_PROPOSAL = `# Proposal
-
-## Objective
-Describe the target behavior and acceptance criteria for the selected repository.
-
-## Invariants
-- Preserve existing public interfaces and passing tests.
-
-## Non-Goals
-- Do not modify \`proposal.md\` or unrelated modules.
-`;
-
-const AUTO_EXPAND_EVENTS = new Set([
-  "prefilter_rejected",
-  "intent_audit_rejected",
-  "tool_blocked",
-  "escalated",
-  "circuit_breaker_halt",
-]);
-
-interface PaletteAction {
-  id: string;
-  label: string;
-  shortcut?: string;
-  run: () => void | Promise<void>;
-}
-
-interface SettingsDraft {
-  baseUrl: string;
-  apiKeyInput: string;
-  clearApiKey: boolean;
-  l1Model: string;
-  l2Model: string;
-  plannerTier: "L1" | "L2";
-  supportsDeveloperRole: boolean;
-  maxTokensField: string;
-  thinkingFormat: string;
-  mockMode: boolean;
-  workspaceInput: string;
-}
-
-interface UiState {
-  connected: boolean;
-  busy: boolean;
-  chatBusy: boolean;
-  settingsOpen: boolean;
-  settingsBusy: boolean;
-  testResult: ConfigTestReply | null;
-  settingsFeedback: string;
-  errorBanner: string;
-  layoutMode: LayoutMode;
-  focusedStream: StreamKind;
-  drawerOpen: boolean;
-  conflictDemo: boolean;
-  paletteOpen: boolean;
-  paletteQuery: string;
-  chatInput: string;
-  proposalDraft: string;
-  userConfig: MaskedUserConfig | null;
-  workspace: WorkspaceInfo | null;
-  session: SessionState | null;
-  events: EventRecord[];
-  expandedSeqs: Set<number>;
-  draft: SettingsDraft;
-  vfsFiles: VirtualFileEntry[];
-  vfsOpen: boolean;
-  vfsSelectedPath: string;
-  vfsSelectedContent: string;
-  vfsHtmlPreview: string | null;
-}
-
-const api: ThermalBackend = createBackend();
 const isTrialMode = import.meta.env.VITE_THERMAL_MODE === "trial";
 
-const state: UiState = {
-  connected: false,
-  busy: false,
-  chatBusy: false,
-  settingsOpen: false,
-  settingsBusy: false,
-  testResult: null,
-  settingsFeedback: "",
-  errorBanner: "",
-  layoutMode: window.innerWidth >= 1024 ? "split" : "single",
-  focusedStream: "intent",
-  drawerOpen: false,
-  conflictDemo: false,
-  paletteOpen: false,
-  paletteQuery: "",
-  chatInput: "",
-  proposalDraft: DEFAULT_PROPOSAL,
-  userConfig: null,
-  workspace: null,
-  session: null,
-  events: [],
-  expandedSeqs: new Set<number>(),
-  draft: {
-    baseUrl: "https://api.openai.com/v1",
-    apiKeyInput: "",
-    clearApiKey: false,
-    l1Model: "gpt-4o-mini",
-    l2Model: "gpt-4o",
-    plannerTier: "L2",
-    supportsDeveloperRole: true,
-    maxTokensField: "max_tokens",
-    thinkingFormat: "none",
-    mockMode: isTrialMode,
-    workspaceInput: "",
-  },
-  vfsFiles: [],
-  vfsOpen: false,
-  vfsSelectedPath: "",
-  vfsSelectedContent: "",
-  vfsHtmlPreview: null,
-};
+const SLASH_COMMANDS: PopoverOption[] = [
+  { label: "/proposal", desc: "Synthesize proposal.md from chat", insert: "/proposal", isCommand: true },
+  { label: "/push", desc: "Push proposal.md to Execution stage", insert: "/push", isCommand: true },
+  { label: "/approve", desc: "Approve verified plan and run L1", insert: "/approve", isCommand: true },
+  { label: "/rollback", desc: "Rollback workspace to Git snapshot", insert: "/rollback", isCommand: true },
+  { label: "/new", desc: "Start a new session", insert: "/new", isCommand: true },
+  { label: "/files", desc: "Open Files & Git Diff drawer", insert: "/files", isCommand: true },
+  { label: "/docs", desc: "Open proposal.md / plan.md drawer", insert: "/docs", isCommand: true },
+  { label: "/trajectory", desc: "Open Trajectory & Telemetry drawer", insert: "/trajectory", isCommand: true },
+  { label: "/settings", desc: "Open Model & Provider settings", insert: "/settings", isCommand: true },
+];
 
-let pollTimer: number | null = null;
+class ThermalWorkbenchApp {
+  private readonly api: ThermalBackend;
+  private readonly root: HTMLElement;
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+  // Core data
+  private state: SessionState | null = null;
+  private config: MaskedUserConfig | null = null;
+  private sessions: SessionSummary[] = [];
+  private events: EventRecord[] = [];
+  private connected = false;
 
-function shortWorkspaceName(path: string): string {
-  if (!path) return "No workspace";
-  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-}
+  // Layout & UI state
+  private sidebarCollapsed = false;
+  private stageMode: StageMode = "intent";
+  private layoutMode: LayoutMode = "single";
+  private activeTier: "L1" | "L2" = "L2";
+  private composerText = "";
+  private flatWorkspaceFiles: string[] = [];
+  private popoverItems: PopoverOption[] = [];
+  private popoverIndex = 0;
 
-function syncDraftFromConfig(cfg: MaskedUserConfig, ws?: WorkspaceInfo): void {
-  state.userConfig = cfg;
-  if (ws) state.workspace = ws;
-  state.draft = {
-    baseUrl: cfg.l2.base_url || cfg.l1.base_url || "https://api.openai.com/v1",
-    apiKeyInput: "",
-    clearApiKey: false,
-    l1Model: cfg.l1.model || "gpt-4o-mini",
-    l2Model: cfg.l2.model || "gpt-4o",
-    plannerTier: cfg.planner_tier,
-    supportsDeveloperRole: cfg.l2.compat.supports_developer_role,
-    maxTokensField: cfg.l2.compat.max_tokens_field || "max_tokens",
-    thinkingFormat: cfg.l2.compat.thinking_format || "none",
-    mockMode: cfg.mock_mode,
-    workspaceInput: ws?.path || cfg.workspace_path || "",
+  // Streaming deltas
+  private streaming: StreamingOverlay = {
+    intentText: "",
+    intentReasoning: "",
+    execText: "",
+    execReasoning: "",
   };
-}
 
-async function refreshVfsSnapshot(): Promise<void> {
-  if (!isTrialMode || !api.listFiles) return;
-  state.vfsFiles = await api.listFiles();
-  if (state.vfsSelectedPath && api.readWorkspaceFile) {
-    const content = await api.readWorkspaceFile(state.vfsSelectedPath);
-    if (content !== null) {
-      state.vfsSelectedContent = content;
-    }
-  } else if (state.vfsFiles.length > 0 && api.readWorkspaceFile) {
-    const preferred =
-      state.vfsFiles.find((f) => f.path === "src/math.js") ?? state.vfsFiles[0];
-    if (preferred) {
-      state.vfsSelectedPath = preferred.path;
-      state.vfsSelectedContent = (await api.readWorkspaceFile(preferred.path)) ?? "";
-    }
+  // Right collapsible inspector drawer (hidden by default)
+  private insp: InspectorState = {
+    open: false,
+    tab: "files",
+    treeByPath: {},
+    expandedDirs: new Set<string>(),
+    selectedFile: null,
+    selectedFileContent: "",
+    selectedFileBinary: false,
+    selectedFileTruncated: false,
+    showGitDiff: false,
+    gitInfo: null,
+    activeDoc: "proposal",
+    editingDoc: false,
+    docDraft: "",
+  };
+
+  // Settings modal state
+  private settingsOpen = false;
+  private settingsTab: SettingsTab = "models";
+  private settingsDraft: SettingsDraft | null = null;
+  private settingsTesting = false;
+  private settingsSaving = false;
+  private testResult: ConfigTestReply | null = null;
+
+  // Command palette state
+  private paletteOpen = false;
+  private paletteQuery = "";
+  private paletteIndex = 0;
+
+  // Toast
+  private toastText = "";
+  private toastIsErr = false;
+  private toastTimer: number | null = null;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.api = createBackend();
+    this.bindGlobalShortcuts();
+    void this.bootstrap();
   }
-  if (api.readWorkspaceFile) {
-    state.vfsHtmlPreview = await api.readWorkspaceFile("index.html");
+
+  private showToast(msg: string, isErr = false): void {
+    this.toastText = msg;
+    this.toastIsErr = isErr;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      this.toastText = "";
+      this.updateToastDom();
+    }, 3200);
+    this.updateToastDom();
   }
-}
 
-async function triggerVfsZipExport(): Promise<void> {
-  if (!api.exportWorkspaceZip) return;
-  const { filename, blob } = await api.exportWorkspaceZip();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+  private updateToastDom(): void {
+    const el = this.root.querySelector<HTMLElement>("#app-toast");
+    if (!el) return;
+    el.textContent = this.toastText;
+    el.className = `toast ${this.toastText ? "" : "hidden"} ${this.toastIsErr ? "err" : ""}`;
+  }
 
-function startPollingIfBusy(): void {
-  if (pollTimer !== null) return;
-  pollTimer = window.setInterval(async () => {
+  private async bootstrap(): Promise<void> {
+    this.render();
     try {
-      const s = await api.getState();
-      if (s) {
-        state.session = s;
-        state.workspace = s.workspace;
-        await refreshVfsSnapshot();
-        render();
-        if (!s.busy && pollTimer !== null) {
-          window.clearInterval(pollTimer);
-          pollTimer = null;
+      const [cfgRes, state, sessRes] = await Promise.all([
+        this.api.getConfig(),
+        this.api.getState(),
+        this.api.listSessions(),
+      ]);
+      if (cfgRes.ok && cfgRes.config) {
+        this.config = cfgRes.config;
+        this.activeTier = cfgRes.config.planner_tier;
+      }
+      if (state) {
+        this.state = state;
+      }
+      if (sessRes.ok && sessRes.sessions) {
+        this.sessions = sessRes.sessions;
+      }
+      await this.refreshWorkspaceTree("");
+    } catch (err) {
+      this.showToast(`Failed to connect to thermal-core: ${String(err)}`, true);
+    }
+
+    this.api.connectEvents(
+      (ev) => this.handleSseEvent(ev),
+      (conn) => {
+        this.connected = conn;
+        this.render();
+      }
+    );
+    this.render();
+  }
+
+  private handleSseEvent(ev: EventRecord): void {
+    if (ev.type === "intent_chat_delta") {
+      if (!this.state?.busy) return;
+      this.streaming.intentText += String(ev.payload.delta ?? "");
+      this.render({ preserveScroll: false, autoScrollFeed: true });
+      return;
+    }
+    if (ev.type === "intent_reasoning_delta") {
+      if (!this.state?.busy) return;
+      this.streaming.intentReasoning += String(ev.payload.delta ?? "");
+      this.render({ preserveScroll: false, autoScrollFeed: true });
+      return;
+    }
+    if (ev.type === "exec_text_delta") {
+      if (!this.state?.busy) return;
+      this.streaming.execText += String(ev.payload.delta ?? "");
+      this.render({ preserveScroll: false, autoScrollFeed: true });
+      return;
+    }
+    if (ev.type === "exec_reasoning_delta") {
+      if (!this.state?.busy) return;
+      this.streaming.execReasoning += String(ev.payload.delta ?? "");
+      this.render({ preserveScroll: false, autoScrollFeed: true });
+      return;
+    }
+
+    // Durable JSONL event — deduplicate by seq
+    if (ev.seq > 0 && this.events.some((e) => e.seq === ev.seq && e.run_id === ev.run_id)) {
+      return;
+    }
+    this.events.push(ev);
+
+    if (ev.type === "intent_chat_turn" || ev.type === "intent_chat_error") {
+      this.streaming.intentText = "";
+      this.streaming.intentReasoning = "";
+      void this.syncStateAndSessions();
+      return;
+    }
+    if (ev.type === "llm_turn" || ev.type === "run_finished" || ev.type === "circuit_breaker_halt") {
+      this.streaming.execText = "";
+      this.streaming.execReasoning = "";
+    }
+    if (
+      ev.type === "proposal_pushed" ||
+      ev.type === "prefilter_passed" ||
+      ev.type === "prefilter_rejected" ||
+      ev.type === "intent_audit_approved" ||
+      ev.type === "intent_audit_rejected" ||
+      ev.type === "plan_approved" ||
+      ev.type === "escalated" ||
+      ev.type === "elevated_to_l2" ||
+      ev.type === "run_finished" ||
+      ev.type === "circuit_breaker_halt" ||
+      ev.type === "git_rollback"
+    ) {
+      void this.syncStateAndSessions();
+      if (this.insp.open && this.insp.tab === "files") {
+        void this.refreshWorkspaceGit();
+      }
+      return;
+    }
+
+    this.render({ autoScrollFeed: true });
+  }
+
+  private async syncStateAndSessions(): Promise<void> {
+    const [st, sessRes] = await Promise.all([this.api.getState(), this.api.listSessions()]);
+    if (st) {
+      this.state = st;
+      if (!st.busy) {
+        this.streaming = { intentText: "", intentReasoning: "", execText: "", execReasoning: "" };
+      }
+    }
+    if (sessRes.ok && sessRes.sessions) this.sessions = sessRes.sessions;
+    this.render({ autoScrollFeed: true });
+  }
+
+  private async refreshWorkspaceTree(dirPath: string): Promise<void> {
+    const res = await this.api.getWorkspaceTree(dirPath);
+    if (res.ok && res.entries) {
+      this.insp.treeByPath[dirPath] = res.entries;
+      if (dirPath === "") {
+        this.flatWorkspaceFiles = res.entries.filter((e) => e.type === "file").map((e) => e.path);
+      } else {
+        const added = res.entries.filter((e) => e.type === "file").map((e) => e.path);
+        this.flatWorkspaceFiles = Array.from(new Set([...this.flatWorkspaceFiles, ...added]));
+      }
+    }
+  }
+
+  private async refreshWorkspaceGit(): Promise<void> {
+    const res = await this.api.getWorkspaceGit();
+    if (res.ok) {
+      this.insp.gitInfo = res;
+    }
+  }
+
+  private async openWorkspaceFile(path: string): Promise<void> {
+    const res = await this.api.getWorkspaceFile(path);
+    if (!res.ok) {
+      this.showToast(res.error ?? `Unable to read ${path}`, true);
+      return;
+    }
+    this.insp.selectedFile = path;
+    this.insp.selectedFileContent = res.content ?? "";
+    this.insp.selectedFileBinary = Boolean(res.binary);
+    this.insp.selectedFileTruncated = Boolean(res.truncated);
+    this.insp.showGitDiff = false;
+    this.render();
+  }
+
+  private openInspector(tab: InspectorTab, opts?: { doc?: "proposal" | "plan"; gitDiff?: boolean }): void {
+    this.insp.open = true;
+    this.insp.tab = tab;
+    if (opts?.doc) {
+      this.insp.activeDoc = opts.doc;
+      this.insp.editingDoc = false;
+    }
+    if (opts?.gitDiff !== undefined) {
+      this.insp.showGitDiff = opts.gitDiff;
+    }
+    if (tab === "files") {
+      void this.refreshWorkspaceTree("").then(() => this.refreshWorkspaceGit()).then(() => this.render());
+    }
+    this.render();
+  }
+
+  private openSettings(tab: SettingsTab = "models"): void {
+    if (this.config) {
+      this.settingsDraft = buildSettingsDraft(this.config);
+    }
+    this.settingsTab = tab;
+    this.testResult = null;
+    this.settingsOpen = true;
+    this.render();
+  }
+
+  private getPaletteCommands(): PaletteCommand[] {
+    return [
+      { id: "new_session", title: "New Session", run: () => this.createNewSession() },
+      {
+        id: "mode_intent",
+        title: "Switch to Intent View (Chat & Proposal)",
+        run: () => {
+          this.stageMode = "intent";
+          this.render();
+        },
+      },
+      {
+        id: "mode_exec",
+        title: "Switch to Execution View (Plan & Run)",
+        run: () => {
+          this.stageMode = "execution";
+          this.render();
+        },
+      },
+      {
+        id: "layout_single",
+        title: "Layout: Single-Pane Focus",
+        run: () => {
+          this.layoutMode = "single";
+          this.render();
+        },
+      },
+      {
+        id: "layout_split",
+        title: "Layout: Split View (Intent + Execution)",
+        run: () => {
+          this.layoutMode = "split";
+          this.render();
+        },
+      },
+      {
+        id: "layout_drawer",
+        title: "Layout: Execution Slide-Over Drawer",
+        run: () => {
+          this.layoutMode = "drawer";
+          this.render();
+        },
+      },
+      { id: "insp_files", title: "Inspector: Files & Git Diff", shortcut: "Ctrl+I", run: () => this.openInspector("files") },
+      { id: "insp_docs", title: "Inspector: proposal.md / plan.md", run: () => this.openInspector("docs") },
+      { id: "insp_traj", title: "Inspector: Trajectory & Telemetry", run: () => this.openInspector("trajectory") },
+      { id: "push_prop", title: "Push proposal.md to Execution", run: () => this.handlePushProposal() },
+      { id: "approve_plan", title: "Approve Verified Plan & Run L1", run: () => this.handleApprovePlan() },
+      { id: "rollback", title: "Rollback Workspace to Git Baseline", run: () => this.handleRollback() },
+      { id: "settings", title: "Open Settings (Models, Permissions, Workspace)", run: () => this.openSettings("models") },
+      {
+        id: "toggle_sidebar",
+        title: "Toggle Left Sidebar",
+        shortcut: "Ctrl+B",
+        run: () => {
+          this.sidebarCollapsed = !this.sidebarCollapsed;
+          this.render();
+        },
+      },
+    ];
+  }
+
+  private bindGlobalShortcuts(): void {
+    window.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        this.paletteOpen = !this.paletteOpen;
+        this.paletteQuery = "";
+        this.paletteIndex = 0;
+        this.render();
+        if (this.paletteOpen) {
+          this.root.querySelector<HTMLInputElement>("#palette-input")?.focus();
+        }
+      } else if (mod && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        this.sidebarCollapsed = !this.sidebarCollapsed;
+        this.render();
+      } else if (mod && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        this.insp.open = !this.insp.open;
+        if (this.insp.open && this.insp.tab === "files") {
+          void this.refreshWorkspaceTree("").then(() => this.refreshWorkspaceGit()).then(() => this.render());
+        }
+        this.render();
+      } else if (e.key === "Escape") {
+        if (this.paletteOpen) {
+          this.paletteOpen = false;
+          this.render();
+        } else if (this.settingsOpen) {
+          this.settingsOpen = false;
+          this.render();
         }
       }
-    } catch {
-      // Keep waiting silently until reconnect.
-    }
-  }, 500);
-}
+    });
+  }
 
-function getPrimaryAction(): { label: string; run: () => Promise<void> } {
-  const phase = state.session?.phase ?? "Idle";
-  if (phase === "IntentAudit") {
-    return {
-      label: "Approve Plan",
-      run: async () => {
-        await runApiCall(() => api.approvePlan(true));
-        if (state.layoutMode === "single") {
-          state.focusedStream = "execution";
-        }
-        startPollingIfBusy();
-      },
-    };
+  private computePopover(text: string): void {
+    this.popoverIndex = 0;
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("/") && !trimmed.includes(" ")) {
+      const q = trimmed.toLowerCase();
+      this.popoverItems = SLASH_COMMANDS.filter((c) => c.label.startsWith(q));
+      return;
+    }
+    const atMatch = text.match(/(?:^|\s)@([A-Za-z0-9_./-]*)$/);
+    if (atMatch) {
+      const q = (atMatch[1] ?? "").toLowerCase();
+      this.popoverItems = this.flatWorkspaceFiles
+        .filter((f) => f.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((f) => ({ label: `@${f}`, desc: "Workspace file", insert: `@${f} ` }));
+      return;
+    }
+    this.popoverItems = [];
   }
-  if (phase === "Escalated") {
-    return {
-      label: "Escalate to L2",
-      run: async () => {
-        await runApiCall(() => api.escalateToL2(true));
-        startPollingIfBusy();
-      },
-    };
+
+  private applyPopoverSelection(idx: number): void {
+    const item = this.popoverItems[idx];
+    if (!item) return;
+    if (item.isCommand) {
+      this.composerText = "";
+      this.popoverItems = [];
+      void this.executeSlashCommand(item.insert);
+      return;
+    }
+    this.composerText = this.composerText.replace(/@[A-Za-z0-9_./-]*$/, item.insert);
+    this.popoverItems = [];
+    this.render();
+    const ta = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+    if (ta) {
+      ta.focus();
+      ta.selectionStart = ta.selectionEnd = ta.value.length;
+    }
   }
-  if (phase === "Halted" && state.session?.can_rollback) {
-    return {
-      label: "Rollback",
-      run: async () => {
-        await runApiCall(() => api.rollback());
-      },
-    };
+
+  private async executeSlashCommand(cmd: string): Promise<void> {
+    switch (cmd) {
+      case "/proposal":
+        await this.sendChat("", true);
+        break;
+      case "/push":
+        await this.handlePushProposal();
+        break;
+      case "/approve":
+        await this.handleApprovePlan();
+        break;
+      case "/rollback":
+        await this.handleRollback();
+        break;
+      case "/new":
+        await this.createNewSession();
+        break;
+      case "/files":
+        this.openInspector("files");
+        break;
+      case "/docs":
+        this.openInspector("docs");
+        break;
+      case "/trajectory":
+        this.openInspector("trajectory");
+        break;
+      case "/settings":
+        this.openSettings("models");
+        break;
+      default:
+        this.showToast(`Unknown command: ${cmd}`, true);
+    }
   }
-  return {
-    label: "Push Proposal",
-    run: async () => {
-      const isMock = state.userConfig?.mock_mode ?? false;
-      if (!isMock && !state.userConfig?.l2.has_api_key) {
-        state.errorBanner = "Configure your OpenAI-compatible API Key in Settings (or enable Offline Mock Mode).";
-        state.settingsOpen = true;
-        render();
+
+  private async sendChat(rawMessage: string, generateProposal = false): Promise<void> {
+    const msg = rawMessage.trim();
+    if (!msg && !generateProposal) return;
+
+    if (msg.startsWith("/") && !generateProposal) {
+      const cmd = msg.split(/\s+/)[0] ?? "";
+      if (SLASH_COMMANDS.some((c) => c.label === cmd)) {
+        this.composerText = "";
+        this.popoverItems = [];
+        await this.executeSlashCommand(cmd);
         return;
       }
-      state.events = [];
-      state.expandedSeqs.clear();
-      await runApiCall(() =>
-        api.pushProposal(state.proposalDraft, {
-          conflictDemo: state.conflictDemo,
-          mockMode: isMock,
-          async: true,
-        })
-      );
-      startPollingIfBusy();
-    },
-  };
-}
-
-async function runApiCall(fn: () => Promise<{ ok: boolean; error?: string; state?: SessionState }>): Promise<void> {
-  state.busy = true;
-  state.errorBanner = "";
-  render();
-  try {
-    const reply = await fn();
-    if (reply.state) {
-      state.session = reply.state;
-      state.workspace = reply.state.workspace;
     }
-    await refreshVfsSnapshot();
-    if (!reply.ok && reply.error) {
-      state.errorBanner = reply.error;
+
+    this.composerText = "";
+    this.popoverItems = [];
+    if (this.layoutMode === "single") this.stageMode = "intent";
+    this.streaming.intentText = "";
+    this.streaming.intentReasoning = "";
+    this.render({ autoScrollFeed: true });
+
+    const res = await this.api.intentChat(msg, {
+      generate_proposal: generateProposal,
+      stream: true,
+      tier: this.activeTier,
+    });
+    if (!res.ok) {
+      this.showToast(res.error ?? "Chat request failed", true);
     }
-  } catch (err) {
-    state.errorBanner =
-      err instanceof Error
-        ? err.message
-        : isTrialMode
-          ? "Browser trial action failed"
-          : "Failed to reach thermal-core on 127.0.0.1";
-  } finally {
-    state.busy = false;
-    render();
-  }
-}
-
-async function sendIntentChat(generateProposal = false): Promise<void> {
-  const msg = state.chatInput.trim();
-  if (!msg && !generateProposal) return;
-
-  const isMock = state.userConfig?.mock_mode ?? false;
-  if (!isMock && !state.userConfig?.l2.has_api_key) {
-    state.errorBanner = "Configure your API key in Settings before chatting (or enable Offline Mock Mode).";
-    state.settingsOpen = true;
-    render();
-    return;
-  }
-
-  state.chatBusy = true;
-  state.errorBanner = "";
-  render();
-  try {
-    const res = await api.intentChat(msg, { generate_proposal: generateProposal });
     if (res.state) {
-      state.session = res.state;
-      if (res.proposal_updated && res.state.proposal_md) {
-        state.proposalDraft = res.state.proposal_md;
-      }
+      this.state = res.state;
     }
-    if (res.ok) {
-      state.chatInput = "";
-    } else if (res.error) {
-      state.errorBanner = res.error;
+    if (!res.streaming) {
+      await this.syncStateAndSessions();
+    } else {
+      this.render({ autoScrollFeed: true });
     }
-  } catch (err) {
-    state.errorBanner = err instanceof Error ? err.message : "Intent chat request failed";
-  } finally {
-    state.chatBusy = false;
-    render();
-  }
-}
-
-function buildConfigPayloadFromDraft(): Record<string, unknown> {
-  return {
-    base_url: state.draft.baseUrl.trim(),
-    api_key: state.draft.apiKeyInput.trim(),
-    clear_api_key: state.draft.clearApiKey,
-    l1_model: state.draft.l1Model.trim(),
-    l2_model: state.draft.l2Model.trim(),
-    planner_tier: state.draft.plannerTier,
-    mock_mode: state.draft.mockMode,
-    compat: {
-      supports_developer_role: state.draft.supportsDeveloperRole,
-      max_tokens_field: state.draft.maxTokensField.trim() || "max_tokens",
-      thinking_format: state.draft.thinkingFormat,
-    },
-  };
-}
-
-function getPaletteActions(): PaletteAction[] {
-  return [
-    {
-      id: "open-settings",
-      label: "Settings & Workspace Picker (Base URL, API Key, Models)",
-      shortcut: ",",
-      run: () => {
-        state.settingsOpen = true;
-        state.testResult = null;
-        state.settingsFeedback = "";
-      },
-    },
-    {
-      id: "layout-single",
-      label: "Layout: Single-Pane Focus",
-      shortcut: "1",
-      run: () => {
-        state.layoutMode = "single";
-        state.drawerOpen = false;
-      },
-    },
-    {
-      id: "layout-split",
-      label: "Layout: Split View (Intent + Execution)",
-      shortcut: "2",
-      run: () => {
-        state.layoutMode = "split";
-        state.drawerOpen = false;
-      },
-    },
-    {
-      id: "layout-drawer",
-      label: "Layout: Focus + Slide-Over Drawer",
-      shortcut: "3",
-      run: () => {
-        state.layoutMode = "drawer";
-        state.drawerOpen = true;
-      },
-    },
-    {
-      id: "switch-stream",
-      label: `Focus ${state.focusedStream === "intent" ? "Execution" : "Intent"} Stream`,
-      run: () => {
-        state.focusedStream = state.focusedStream === "intent" ? "execution" : "intent";
-      },
-    },
-    {
-      id: "toggle-conflict",
-      label: `Conflict Interception Demo (Mock): ${state.conflictDemo ? "ON" : "OFF"}`,
-      run: () => {
-        state.conflictDemo = !state.conflictDemo;
-      },
-    },
-    {
-      id: "verify-plan",
-      label: "Re-Verify plan.md (PreFilter + Intent Audit)",
-      run: async () => {
-        await runApiCall(() => api.verifyPlan(state.session?.plan_md));
-      },
-    },
-    {
-      id: "reject-plan",
-      label: "Reject Plan (Return to Planning)",
-      run: async () => {
-        await runApiCall(() => api.rejectPlan("Rejected via command palette"));
-      },
-    },
-    {
-      id: "rollback",
-      label: "Rollback Workspace to Git Baseline",
-      run: async () => {
-        await runApiCall(() => api.rollback());
-      },
-    },
-    {
-      id: "collapse-all",
-      label: "Collapse All Execution Details",
-      run: () => {
-        state.expandedSeqs.clear();
-        state.vfsOpen = false;
-      },
-    },
-    ...(isTrialMode
-      ? [
-          {
-            id: "export-zip",
-            label: "Export Virtual Workspace (.zip)",
-            run: async () => {
-              await triggerVfsZipExport();
-            },
-          },
-          {
-            id: "reset-vfs",
-            label: "Reset Virtual Workspace to Starter Project",
-            run: async () => {
-              if (!api.resetWorkspace) return;
-              state.session = await api.resetWorkspace();
-              state.workspace = state.session.workspace;
-              state.proposalDraft = state.session.proposal_md;
-              state.events = [];
-              state.expandedSeqs.clear();
-              await refreshVfsSnapshot();
-            },
-          },
-        ]
-      : []),
-  ];
-}
-
-function renderEventList(stream: StreamKind): string {
-  const filtered = state.events.filter((ev) => ev.stream === stream);
-  if (filtered.length === 0) {
-    return `<div class="empty-note">No ${stream} stream events recorded yet.</div>`;
-  }
-  return filtered
-    .map((ev) => {
-      const isAlert =
-        ev.type === "prefilter_rejected" ||
-        ev.type === "intent_audit_rejected" ||
-        ev.type === "tool_blocked" ||
-        ev.type === "circuit_breaker_halt";
-      const isWarn = ev.type === "escalated";
-      const isOpen = state.expandedSeqs.has(ev.seq);
-      const cls = isAlert ? "event-item alert" : isWarn ? "event-item warn" : "event-item";
-      return `
-        <details class="${cls}" data-seq="${ev.seq}" ${isOpen ? "open" : ""}>
-          <summary class="event-summary">
-            <span>#${ev.seq} ${escapeHtml(ev.type)}</span>
-            <span class="pill">${escapeHtml(ev.phase)}${ev.tier ? ` · ${escapeHtml(ev.tier)}` : ""}</span>
-          </summary>
-          <pre class="event-payload">${escapeHtml(JSON.stringify(ev.payload, null, 2))}</pre>
-        </details>
-      `;
-    })
-    .join("");
-}
-
-function renderIntentSurface(extraClass = ""): string {
-  const pf = state.session?.prefilter;
-  const audit = state.session?.intent_audit;
-  const messages = state.session?.intent_messages ?? [];
-  const planMd = state.session?.plan_md ?? "";
-  return `
-    <section class="surface ${extraClass}" aria-label="Intent Stream">
-      <div class="surface-header">
-        <span>Intent Stream · Chat, proposal.md &amp; Audit</span>
-        <span>${state.userConfig?.mock_mode ? "Mock Mode" : escapeHtml(state.userConfig?.l2.model || "L2")}</span>
-      </div>
-      <div class="surface-body">
-        <div class="card">
-          <div class="card-title">
-            <span>Intent Chat</span>
-            <span class="pill">${messages.length} msgs</span>
-          </div>
-          <div class="chat-thread">
-            ${
-              messages.length === 0
-                ? `<div class="empty-note">Describe your task to scope invariants &amp; Non-Goals, then synthesize proposal.md.</div>`
-                : messages
-                    .map(
-                      (m) =>
-                        `<div class="chat-bubble ${m.role}">${escapeHtml(m.content)}</div>`
-                    )
-                    .join("")
-            }
-          </div>
-          <div class="chat-composer">
-            <textarea
-              id="intent-chat-input"
-              class="chat-input"
-              placeholder="Ask to scope a change or refine proposal.md... (Enter to send, Shift+Enter newline)"
-              ${state.chatBusy ? "disabled" : ""}
-            >${escapeHtml(state.chatInput)}</textarea>
-            <div class="chat-footer">
-              <button id="btn-gen-proposal" class="ghost-btn" ${state.chatBusy ? "disabled" : ""}>
-                Generate proposal.md
-              </button>
-              <button id="btn-send-chat" class="ghost-btn" ${state.chatBusy ? "disabled" : ""}>
-                ${state.chatBusy ? "Thinking..." : "Send"}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title">
-            <span>proposal.md (Intent Authority)</span>
-            <span class="pill">Editable</span>
-          </div>
-          <textarea id="proposal-editor" class="editor">${escapeHtml(state.proposalDraft)}</textarea>
-        </div>
-
-        ${
-          pf
-            ? `<div class="card">
-                <div class="card-title">
-                  <span>Bidirectional Verification Gate</span>
-                  <span class="pill ${pf.passed && audit?.approved ? "ok" : "danger"}">
-                    ${pf.passed ? (audit?.approved ? "VERIFIED" : "AUDIT REJECTED") : "PREFILTER REJECTED"}
-                  </span>
-                </div>
-                <div class="telemetry-row">
-                  <span>allowlist: ${escapeHtml(pf.allowlist.join(", ") || "none")}</span>
-                  <span>acceptance: ${escapeHtml(pf.acceptance_command || "none")}</span>
-                </div>
-                ${
-                  pf.errors.length > 0
-                    ? `<pre class="event-payload">${escapeHtml(pf.errors.join("\n"))}</pre>`
-                    : ""
-                }
-                ${
-                  planMd
-                    ? `<details class="event-item" style="margin-top:8px">
-                        <summary class="event-summary"><span>plan.md (generated)</span><span class="pill">${planMd.length} B</span></summary>
-                        <pre class="event-payload">${escapeHtml(planMd)}</pre>
-                      </details>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
-
-        ${renderEventList("intent")}
-      </div>
-    </section>
-  `;
-}
-
-function renderExecutionSurface(extraClass = ""): string {
-  const tel = state.session?.telemetry;
-  const esc = state.session?.escalation;
-  const diff = state.session?.diff_preview ?? "";
-  return `
-    <section class="surface ${extraClass}" aria-label="Execution Stream">
-      <div class="surface-header">
-        <span>Execution Stream · JSONL Trace</span>
-        <span>${escapeHtml(state.session?.run_id || "idle")}</span>
-      </div>
-      <div class="surface-body">
-        ${
-          tel
-            ? `<div class="card">
-                <div class="card-title">
-                  <span>Derived JSONL Telemetry</span>
-                  <span class="pill ${tel.exit_code === 0 ? "ok" : ""}">exit=${tel.exit_code}</span>
-                </div>
-                <div class="telemetry-row">
-                  <span>tier=${escapeHtml(tel.tier)}</span>
-                  <span>events=${tel.event_count}</span>
-                  <span>iters=${tel.iterations}</span>
-                  <span>rejections=${tel.rejections}</span>
-                  <span>escalations=${tel.escalations}</span>
-                  <span>tokens=${tel.tokens_in}/${tel.tokens_out}</span>
-                </div>
-              </div>`
-            : ""
-        }
-
-        ${
-          esc
-            ? `<div class="card" style="border-color: rgba(245, 185, 66, 0.55)">
-                <div class="card-title">
-                  <span>L1 Escalation Report</span>
-                  <span class="pill warn">Escalated</span>
-                </div>
-                <pre class="event-payload">${escapeHtml(JSON.stringify(esc, null, 2))}</pre>
-              </div>`
-            : ""
-        }
-
-        ${
-          diff
-            ? `<details class="event-item">
-                <summary class="event-summary"><span>${isTrialMode ? "VFS Diff Preview" : "Git Diff Preview"}</span><span class="pill">${diff.length} B</span></summary>
-                <pre class="event-payload">${escapeHtml(diff)}</pre>
-              </details>`
-            : ""
-        }
-
-        ${
-          isTrialMode
-            ? `<details id="vfs-explorer" class="event-item" ${state.vfsOpen ? "open" : ""}>
-                <summary class="event-summary">
-                  <span>Workspace Files (In-Browser VFS)</span>
-                  <span class="pill">${state.vfsFiles.length} files</span>
-                </summary>
-                <div class="vfs-panel">
-                  <div class="vfs-toolbar">
-                    <div class="vfs-file-pills">
-                      ${state.vfsFiles
-                        .map(
-                          (f) =>
-                            `<button class="pill clickable ${f.path === state.vfsSelectedPath ? "ok" : ""}" data-vfs-file="${escapeHtml(f.path)}">${escapeHtml(f.path)}${f.modified ? " *" : ""}</button>`
-                        )
-                        .join("")}
-                    </div>
-                    <div class="inline-row">
-                      <button id="btn-vfs-reset" class="ghost-btn">Reset</button>
-                      <button id="btn-vfs-export" class="ghost-btn">Export .zip</button>
-                    </div>
-                  </div>
-                  ${
-                    state.vfsSelectedPath
-                      ? `<textarea id="vfs-file-editor" class="editor vfs-editor" spellcheck="false">${escapeHtml(state.vfsSelectedContent)}</textarea>
-                         <div class="vfs-hint">
-                           <span>${escapeHtml(state.vfsSelectedPath)} · Web Worker JS sandbox (node/npm test/check) · Full native shell &amp; Git available in <a href="${DESKTOP_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer">Desktop binary</a>.</span>
-                           <button id="btn-vfs-save-file" class="ghost-btn">Save File</button>
-                         </div>`
-                      : ""
-                  }
-                </div>
-              </details>`
-            : ""
-        }
-
-        ${
-          isTrialMode && state.vfsHtmlPreview
-            ? `<details class="event-item">
-                <summary class="event-summary"><span>Live HTML Preview (Sandboxed iframe)</span><span class="pill">index.html</span></summary>
-                <iframe class="vfs-iframe" sandbox="allow-scripts" srcdoc="${escapeHtml(state.vfsHtmlPreview)}"></iframe>
-              </details>`
-            : ""
-        }
-
-        ${renderEventList("execution")}
-      </div>
-    </section>
-  `;
-}
-
-function renderSettingsModal(): string {
-  if (!state.settingsOpen) return "";
-  const cfg = state.userConfig;
-  const ws = state.workspace;
-  const keyBadge = cfg?.l2.has_api_key
-    ? `Saved (${cfg.l2.api_key_source}): ${cfg.l2.api_key_masked}`
-    : "No API key configured";
-
-  return `
-    <div id="settings-backdrop" class="modal-backdrop">
-      <div class="settings-modal" role="dialog" aria-label="Settings and Workspace">
-        <div class="settings-header">
-          <span class="settings-title">Thermal Settings &amp; Workspace</span>
-          <button id="btn-close-settings" class="ghost-btn">Esc</button>
-        </div>
-
-        <div class="field-grid">
-          <div class="field full">
-            <label>Target Workspace Folder</label>
-            <div class="inline-row">
-              <input id="set-workspace" type="text" value="${escapeHtml(state.draft.workspaceInput)}" placeholder="C:/path/to/your/repo" />
-              <button id="btn-browse-ws" class="ghost-btn">Browse…</button>
-              <button id="btn-apply-ws" class="ghost-btn">Use</button>
-            </div>
-            <div class="status-note ${ws?.exists ? (ws.is_git_repo ? "ok" : "") : "danger"}">
-              ${
-                isTrialMode
-                  ? `In-Browser VFS (${escapeHtml(ws?.path || "vfs://starter-calc")}) · ${ws?.is_clean ? "clean snapshot" : "modified"} · Use Browse… on Chromium to load a local folder, or install Desktop for native shell &amp; Git.`
-                  : ws
-                    ? ws.exists
-                      ? ws.is_git_repo
-                        ? `Git repo (${escapeHtml(ws.branch || "HEAD")}) · ${ws.is_clean ? "clean" : "modified"}`
-                        : "Directory exists (not a Git repo; rollback disabled)"
-                      : "Directory does not exist"
-                    : "Select a local project directory"
-              }
-            </div>
-            ${
-              cfg && cfg.recent_workspaces.length > 0
-                ? `<div class="recent-list">
-                    ${cfg.recent_workspaces
-                      .map(
-                        (rw) =>
-                          `<button class="pill clickable" data-recent-ws="${escapeHtml(rw)}">${escapeHtml(shortWorkspaceName(rw))}</button>`
-                      )
-                      .join("")}
-                  </div>`
-                : ""
-            }
-          </div>
-
-          <div class="field full">
-            <label>OpenAI-Compatible Base URL</label>
-            <input id="set-base-url" type="text" value="${escapeHtml(state.draft.baseUrl)}" placeholder="https://api.openai.com/v1" />
-          </div>
-
-          <div class="field full">
-            <label>API Key (${escapeHtml(keyBadge)} — leave blank to keep existing)</label>
-            <div class="inline-row">
-              <input id="set-api-key" type="password" value="${escapeHtml(state.draft.apiKeyInput)}" placeholder="sk-..." autocomplete="off" />
-              <label style="display:flex;align-items:center;gap:5px;white-space:nowrap">
-                <input id="set-clear-key" type="checkbox" ${state.draft.clearApiKey ? "checked" : ""} /> Clear
-              </label>
-            </div>
-          </div>
-
-          <div class="field">
-            <label>L1 Model (Fast Execution)</label>
-            <input id="set-l1-model" type="text" value="${escapeHtml(state.draft.l1Model)}" />
-          </div>
-
-          <div class="field">
-            <label>L2 Model (Planner / Escalation)</label>
-            <input id="set-l2-model" type="text" value="${escapeHtml(state.draft.l2Model)}" />
-          </div>
-
-          <div class="field">
-            <label>Planner Tier</label>
-            <select id="set-planner-tier">
-              <option value="L2" ${state.draft.plannerTier === "L2" ? "selected" : ""}>L2 (Recommended)</option>
-              <option value="L1" ${state.draft.plannerTier === "L1" ? "selected" : ""}>L1 (Benchmarking)</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label>Thinking Format</label>
-            <select id="set-thinking-fmt">
-              <option value="none" ${state.draft.thinkingFormat === "none" ? "selected" : ""}>none</option>
-              <option value="reasoning_content" ${state.draft.thinkingFormat === "reasoning_content" ? "selected" : ""}>reasoning_content</option>
-              <option value="think_tags" ${state.draft.thinkingFormat === "think_tags" ? "selected" : ""}>think_tags</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label>Max Tokens Field</label>
-            <input id="set-max-tokens-field" type="text" value="${escapeHtml(state.draft.maxTokensField)}" />
-          </div>
-
-          <div class="field" style="justify-content:center">
-            <label style="display:flex;align-items:center;gap:6px;margin-top:14px">
-              <input id="set-dev-role" type="checkbox" ${state.draft.supportsDeveloperRole ? "checked" : ""} />
-              supports_developer_role
-            </label>
-            <label style="display:flex;align-items:center;gap:6px;margin-top:4px">
-              <input id="set-mock-mode" type="checkbox" ${state.draft.mockMode ? "checked" : ""} />
-              ${isTrialMode ? "Offline Demo Mode (no API key needed)" : "Offline Mock Mode (no API calls)"}
-            </label>
-          </div>
-        </div>
-
-        ${
-          state.testResult
-            ? `<div class="status-note ${state.testResult.ok ? "ok" : "danger"}">
-                ${
-                  state.testResult.ok
-                    ? `Connected · HTTP ${state.testResult.http_status} · ${state.testResult.latency_ms}ms · model=${escapeHtml(state.testResult.model)}`
-                    : `Connection failed · HTTP ${state.testResult.http_status} · ${escapeHtml(state.testResult.error || "Unknown error")}`
-                }
-              </div>`
-            : ""
-        }
-        ${state.settingsFeedback ? `<div class="status-note ok">${escapeHtml(state.settingsFeedback)}</div>` : ""}
-
-        <div class="settings-footer">
-          <span class="status-note">${escapeHtml(cfg?.config_path || "")}</span>
-          <div class="inline-row">
-            <button id="btn-test-conn" class="ghost-btn" ${state.settingsBusy ? "disabled" : ""}>
-              ${state.settingsBusy ? "Testing..." : "Test Connection"}
-            </button>
-            <button id="btn-save-settings" class="primary-btn" ${state.settingsBusy ? "disabled" : ""}>
-              Save Settings
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderPalette(): string {
-  if (!state.paletteOpen) return "";
-  const q = state.paletteQuery.trim().toLowerCase();
-  const actions = getPaletteActions().filter(
-    (a) => q.length === 0 || a.label.toLowerCase().includes(q)
-  );
-  return `
-    <div id="palette-backdrop" class="modal-backdrop">
-      <div class="palette" role="dialog" aria-label="Command Palette">
-        <input
-          id="palette-input"
-          class="palette-input"
-          type="text"
-          placeholder="Type a command (settings, layout, verify, reject, rollback)..."
-          value="${escapeHtml(state.paletteQuery)}"
-        />
-        <div class="palette-list">
-          ${actions
-            .map(
-              (a) => `
-              <button class="palette-item" data-action-id="${a.id}">
-                <span>${escapeHtml(a.label)}</span>
-                ${a.shortcut ? `<span class="palette-shortcut">${escapeHtml(a.shortcut)}</span>` : ""}
-              </button>
-            `
-            )
-            .join("")}
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function render(): void {
-  const root = document.getElementById("app");
-  if (!root) return;
-
-  const phase = state.session?.phase ?? "Idle";
-  const phaseClass =
-    phase === "Completed"
-      ? "ok"
-      : phase === "Escalated"
-        ? "warn"
-        : phase === "Halted"
-          ? "danger"
-          : "";
-
-  const isRunning = state.busy || (state.session?.busy ?? false);
-  const primary = getPrimaryAction();
-
-  const wsLabel = shortWorkspaceName(state.workspace?.path || state.userConfig?.workspace_path || "");
-  const modelLabel = state.userConfig?.mock_mode
-    ? isTrialMode
-      ? "demo"
-      : "mock"
-    : state.userConfig?.l2.has_api_key
-      ? state.userConfig.l2.model
-      : "configure API";
-
-  let workspaceHtml = "";
-  if (state.layoutMode === "split") {
-    workspaceHtml = `${renderIntentSurface()}${renderExecutionSurface()}`;
-  } else if (state.layoutMode === "drawer") {
-    const mainIsIntent = state.focusedStream === "intent";
-    const mainHtml = mainIsIntent
-      ? renderIntentSurface("surface-main")
-      : renderExecutionSurface("surface-main");
-    const drawerHtml = state.drawerOpen
-      ? mainIsIntent
-        ? renderExecutionSurface("surface-drawer")
-        : renderIntentSurface("surface-drawer")
-      : "";
-    workspaceHtml = `${mainHtml}${drawerHtml}`;
-  } else {
-    workspaceHtml =
-      state.focusedStream === "intent" ? renderIntentSurface() : renderExecutionSurface();
   }
 
-  root.innerHTML = `
-    <header class="topbar">
-      <div class="brand-group">
-        <span class="brand">Thermal</span>
-        ${isTrialMode ? `<span class="pill trial-pill">Web Trial (In-Browser VFS)</span>` : ""}
-        <span class="pill ${phaseClass}">${escapeHtml(phase)}</span>
-        <span class="pill ${state.connected ? "ok" : ""}">${isTrialMode ? "VFS" : state.connected ? "SSE" : "Offline"}</span>
-        <button id="context-pill" class="pill clickable ${!state.userConfig?.mock_mode && !state.userConfig?.l2.has_api_key ? "warn" : ""}" title="Open Settings & Workspace">
-          ${escapeHtml(wsLabel)} · ${escapeHtml(modelLabel)}
-        </button>
-      </div>
-      <div class="topbar-right">
-        ${
-          isTrialMode
-            ? `<a class="ghost-btn desktop-link" href="${DESKTOP_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer">Download Desktop</a>`
-            : ""
-        }
-        <button id="palette-trigger" class="kbd-hint" title="Command Palette">⌘K</button>
-        <button id="primary-action" class="primary-btn" ${isRunning ? "disabled" : ""}>
-          ${escapeHtml(isRunning ? "Running..." : primary.label)}
-        </button>
-      </div>
-    </header>
-    ${state.errorBanner ? `<div class="banner-error">${escapeHtml(state.errorBanner)}</div>` : ""}
-    ${state.session?.busy && state.session.status_message ? `<div class="banner-info">${escapeHtml(state.session.status_message)}</div>` : ""}
-    <main class="workspace layout-${state.layoutMode}">
-      ${workspaceHtml}
-    </main>
-    ${renderPalette()}
-    ${renderSettingsModal()}
-  `;
-
-  bindDomEvents(primary.run);
-}
-
-function bindDomEvents(runPrimary: () => Promise<void>): void {
-  const editor = document.getElementById("proposal-editor") as HTMLTextAreaElement | null;
-  if (editor) {
-    editor.addEventListener("input", () => {
-      state.proposalDraft = editor.value;
-    });
-  }
-
-  const chatInput = document.getElementById("intent-chat-input") as HTMLTextAreaElement | null;
-  if (chatInput) {
-    chatInput.addEventListener("input", () => {
-      state.chatInput = chatInput.value;
-    });
-    chatInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        void sendIntentChat(false);
-      }
-    });
-  }
-
-  document.getElementById("btn-send-chat")?.addEventListener("click", () => {
-    void sendIntentChat(false);
-  });
-
-  document.getElementById("btn-gen-proposal")?.addEventListener("click", () => {
-    void sendIntentChat(true);
-  });
-
-  document.getElementById("primary-action")?.addEventListener("click", () => {
-    void runPrimary();
-  });
-
-  document.getElementById("context-pill")?.addEventListener("click", () => {
-    state.settingsOpen = true;
-    state.testResult = null;
-    state.settingsFeedback = "";
-    render();
-  });
-
-  document.getElementById("palette-trigger")?.addEventListener("click", () => {
-    state.paletteOpen = true;
-    state.paletteQuery = "";
-    render();
-    (document.getElementById("palette-input") as HTMLInputElement | null)?.focus();
-  });
-
-  document.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach((el) => {
-    el.addEventListener("toggle", () => {
-      const seq = Number(el.dataset.seq);
-      if (el.open) state.expandedSeqs.add(seq);
-      else state.expandedSeqs.delete(seq);
-    });
-  });
-
-  // In-Browser VFS explorer bindings (trial mode only)
-  const vfsExplorer = document.getElementById("vfs-explorer") as HTMLDetailsElement | null;
-  vfsExplorer?.addEventListener("toggle", () => {
-    state.vfsOpen = vfsExplorer.open;
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-vfs-file]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const target = btn.dataset.vfsFile;
-      if (!target || !api.readWorkspaceFile) return;
-      state.vfsSelectedPath = target;
-      state.vfsSelectedContent = (await api.readWorkspaceFile(target)) ?? "";
-      state.vfsOpen = true;
-      render();
-    });
-  });
-
-  const vfsEditor = document.getElementById("vfs-file-editor") as HTMLTextAreaElement | null;
-  vfsEditor?.addEventListener("input", () => {
-    state.vfsSelectedContent = vfsEditor.value;
-  });
-
-  document.getElementById("btn-vfs-save-file")?.addEventListener("click", async () => {
-    if (!state.vfsSelectedPath || !api.writeWorkspaceFile) return;
-    await api.writeWorkspaceFile(state.vfsSelectedPath, state.vfsSelectedContent);
-    if (state.vfsSelectedPath === "proposal.md") {
-      state.proposalDraft = state.vfsSelectedContent;
+  private async handlePushProposal(): Promise<void> {
+    const proposal = this.state?.proposal_md?.trim() ?? "";
+    if (!proposal) {
+      this.showToast("Draft a proposal.md first in Intent chat or Docs drawer.", true);
+      return;
     }
-    await refreshVfsSnapshot();
-    const s = await api.getState();
-    if (s) state.session = s;
-    render();
-  });
-
-  document.getElementById("btn-vfs-export")?.addEventListener("click", () => {
-    void triggerVfsZipExport();
-  });
-
-  document.getElementById("btn-vfs-reset")?.addEventListener("click", async () => {
-    if (!api.resetWorkspace) return;
-    state.session = await api.resetWorkspace();
-    state.workspace = state.session.workspace;
-    state.proposalDraft = state.session.proposal_md;
-    state.events = [];
-    state.expandedSeqs.clear();
-    await refreshVfsSnapshot();
-    render();
-  });
-
-  // Palette bindings
-  const pBackdrop = document.getElementById("palette-backdrop");
-  pBackdrop?.addEventListener("click", (ev) => {
-    if (ev.target === pBackdrop) {
-      state.paletteOpen = false;
-      render();
-    }
-  });
-
-  const paletteInput = document.getElementById("palette-input") as HTMLInputElement | null;
-  if (paletteInput) {
-    paletteInput.focus();
-    paletteInput.setSelectionRange(paletteInput.value.length, paletteInput.value.length);
-    paletteInput.addEventListener("input", () => {
-      state.paletteQuery = paletteInput.value;
-      render();
+    if (this.layoutMode === "single") this.stageMode = "execution";
+    const res = await this.api.pushProposal(proposal, {
+      conflictDemo: false,
+      mockMode: isTrialMode ? Boolean(this.config?.mock_mode) : false,
+      async: true,
     });
+    if (!res.ok) {
+      this.showToast(res.error ?? "Failed to push proposal", true);
+    }
+    if (res.state) this.state = res.state;
+    this.render({ autoScrollFeed: true });
   }
 
-  document.querySelectorAll<HTMLButtonElement>("[data-action-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.actionId;
-      const action = getPaletteActions().find((a) => a.id === id);
-      state.paletteOpen = false;
-      state.paletteQuery = "";
-      if (action) {
-        void Promise.resolve(action.run()).then(() => render());
-      } else {
-        render();
-      }
-    });
-  });
-
-  // Settings modal bindings
-  const sBackdrop = document.getElementById("settings-backdrop");
-  sBackdrop?.addEventListener("click", (ev) => {
-    if (ev.target === sBackdrop) {
-      state.settingsOpen = false;
-      render();
+  private async handleApprovePlan(): Promise<void> {
+    const res = await this.api.approvePlan(true);
+    if (!res.ok) {
+      this.showToast(res.error ?? "Unable to approve plan", true);
     }
-  });
-  document.getElementById("btn-close-settings")?.addEventListener("click", () => {
-    state.settingsOpen = false;
-    render();
-  });
+    if (res.state) this.state = res.state;
+    this.render({ autoScrollFeed: true });
+  }
 
-  const bindInput = (id: string, onChange: (val: string) => void): void => {
-    const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
-    el?.addEventListener("input", () => onChange(el.value));
-    el?.addEventListener("change", () => onChange(el.value));
-  };
-  const bindCheck = (id: string, onChange: (val: boolean) => void): void => {
-    const el = document.getElementById(id) as HTMLInputElement | null;
-    el?.addEventListener("change", () => onChange(el.checked));
-  };
+  private async handleRejectPlan(): Promise<void> {
+    const reason = window.prompt("What should change in plan.md?", "Refine allowlist and steps");
+    if (reason === null) return;
+    const res = await this.api.rejectPlan(reason);
+    if (!res.ok) this.showToast(res.error ?? "Unable to reject plan", true);
+    if (res.state) this.state = res.state;
+    this.render();
+  }
 
-  bindInput("set-workspace", (v) => (state.draft.workspaceInput = v));
-  bindInput("set-base-url", (v) => (state.draft.baseUrl = v));
-  bindInput("set-api-key", (v) => (state.draft.apiKeyInput = v));
-  bindInput("set-l1-model", (v) => (state.draft.l1Model = v));
-  bindInput("set-l2-model", (v) => (state.draft.l2Model = v));
-  bindInput("set-planner-tier", (v) => (state.draft.plannerTier = v === "L1" ? "L1" : "L2"));
-  bindInput("set-thinking-fmt", (v) => (state.draft.thinkingFormat = v));
-  bindInput("set-max-tokens-field", (v) => (state.draft.maxTokensField = v));
-  bindCheck("set-clear-key", (v) => (state.draft.clearApiKey = v));
-  bindCheck("set-dev-role", (v) => (state.draft.supportsDeveloperRole = v));
-  bindCheck("set-mock-mode", (v) => (state.draft.mockMode = v));
+  private async handleEscalateL2(): Promise<void> {
+    const res = await this.api.escalateToL2(true);
+    if (!res.ok) this.showToast(res.error ?? "Escalation failed", true);
+    if (res.state) this.state = res.state;
+    this.render({ autoScrollFeed: true });
+  }
 
-  document.querySelectorAll<HTMLButtonElement>("[data-recent-ws]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const target = btn.dataset.recentWs;
-      if (!target) return;
-      const res = await api.setWorkspace(target);
-      if (res.workspace) {
-        state.workspace = res.workspace;
-        state.draft.workspaceInput = res.workspace.path;
+  private async handleRollback(): Promise<void> {
+    const res = await this.api.rollback();
+    if (!res.ok) {
+      this.showToast(res.error ?? "Rollback failed", true);
+      return;
+    }
+    if (res.state) this.state = res.state;
+    this.showToast("Workspace rolled back to clean Git snapshot.");
+    await this.refreshWorkspaceGit();
+    this.render();
+  }
+
+  private async createNewSession(): Promise<void> {
+    const res = await this.api.createSession();
+    if (!res.ok) {
+      this.showToast(res.error ?? "Unable to create session", true);
+      return;
+    }
+    if (res.state) this.state = res.state;
+    this.events = [];
+    this.streaming = { intentText: "", intentReasoning: "", execText: "", execReasoning: "" };
+    if (this.layoutMode === "single") this.stageMode = "intent";
+    await this.syncStateAndSessions();
+  }
+
+  private async loadSession(id: string): Promise<void> {
+    const res = await this.api.loadSession(id);
+    if (!res.ok) {
+      this.showToast(res.error ?? "Unable to load session", true);
+      return;
+    }
+    if (res.state) this.state = res.state;
+    this.events = res.events ?? [];
+    this.streaming = { intentText: "", intentReasoning: "", execText: "", execReasoning: "" };
+    this.render();
+  }
+
+  private async switchWorkspace(path: string): Promise<void> {
+    const res = await this.api.setWorkspace(path);
+    if (!res.ok) {
+      this.showToast(res.error ?? "Unable to switch workspace", true);
+      return;
+    }
+    const cfg = await this.api.getConfig();
+    if (cfg.ok && cfg.config) this.config = cfg.config;
+    if (this.state && res.workspace) this.state.workspace = res.workspace;
+    this.insp.treeByPath = {};
+    this.insp.expandedDirs.clear();
+    this.insp.selectedFile = null;
+    await this.refreshWorkspaceTree("");
+    await this.syncStateAndSessions();
+    this.showToast(`Workspace: ${res.workspace?.path ?? path}`);
+  }
+
+  private async browseWorkspace(): Promise<void> {
+    const res = await this.api.browseWorkspace(this.state?.workspace?.path);
+    if (res.cancelled) return;
+    if (!res.ok) {
+      this.showToast(res.error ?? "Folder picker unavailable", true);
+      this.openSettings("workspace");
+      return;
+    }
+    const cfg = await this.api.getConfig();
+    if (cfg.ok && cfg.config) this.config = cfg.config;
+    if (this.state && res.workspace) this.state.workspace = res.workspace;
+    this.insp.treeByPath = {};
+    this.insp.expandedDirs.clear();
+    this.insp.selectedFile = null;
+    await this.refreshWorkspaceTree("");
+    await this.syncStateAndSessions();
+    this.showToast(`Opened ${res.workspace?.path ?? "workspace"}`);
+  }
+
+  private syncSettingsInputsIntoDraft(): void {
+    const draft = this.settingsDraft;
+    if (!draft) return;
+
+    if (this.settingsTab === "models") {
+      const prov = draft.providers.find((p) => p.id === draft.selectedProviderId);
+      if (prov) {
+        const nameEl = this.root.querySelector<HTMLInputElement>("#prov-name");
+        const urlEl = this.root.querySelector<HTMLInputElement>("#prov-url");
+        const keyEl = this.root.querySelector<HTMLInputElement>("#prov-key");
+        const modelsEl = this.root.querySelector<HTMLInputElement>("#prov-models");
+        const thinkEl = this.root.querySelector<HTMLSelectElement>("#prov-thinking");
+        const maxTokEl = this.root.querySelector<HTMLSelectElement>("#prov-maxtokens");
+        const devEl = this.root.querySelector<HTMLSelectElement>("#prov-devrole");
+        if (nameEl) prov.name = nameEl.value.trim();
+        if (urlEl) prov.base_url = urlEl.value.trim();
+        if (keyEl && keyEl.value.trim()) prov.draft_api_key = keyEl.value.trim();
+        if (modelsEl) {
+          prov.models = modelsEl.value
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+        if (thinkEl) prov.compat.thinking_format = thinkEl.value;
+        if (maxTokEl) prov.compat.max_tokens_field = maxTokEl.value;
+        if (devEl) prov.compat.supports_developer_role = devEl.value === "true";
       }
-      if (res.recent_workspaces && state.userConfig) {
-        state.userConfig.recent_workspaces = res.recent_workspaces;
-      }
-      render();
-    });
-  });
+      const rip = this.root.querySelector<HTMLSelectElement>("#role-intent-prov");
+      const rim = this.root.querySelector<HTMLInputElement>("#role-intent-model");
+      const rl1p = this.root.querySelector<HTMLSelectElement>("#role-l1-prov");
+      const rl1m = this.root.querySelector<HTMLInputElement>("#role-l1-model");
+      const rl2p = this.root.querySelector<HTMLSelectElement>("#role-l2-prov");
+      const rl2m = this.root.querySelector<HTMLInputElement>("#role-l2-model");
+      if (rip) draft.intentProviderId = rip.value;
+      if (rim) draft.intentModel = rim.value.trim();
+      if (rl1p) draft.l1ProviderId = rl1p.value;
+      if (rl1m) draft.l1Model = rl1m.value.trim();
+      if (rl2p) draft.l2ProviderId = rl2p.value;
+      if (rl2m) draft.l2Model = rl2m.value.trim();
+    } else if (this.settingsTab === "permissions") {
+      const mi = this.root.querySelector<HTMLInputElement>("#perm-max-iter");
+      const mr = this.root.querySelector<HTMLInputElement>("#perm-max-rej");
+      const ar = this.root.querySelector<HTMLInputElement>("#perm-auto-rollback");
+      if (mi) draft.permissions.max_iterations = Math.max(2, Number(mi.value) || 24);
+      if (mr) draft.permissions.max_plan_rejections = Math.max(1, Number(mr.value) || 3);
+      if (ar) draft.permissions.auto_rollback = ar.checked;
+    } else if (this.settingsTab === "workspace") {
+      const wsEl = this.root.querySelector<HTMLInputElement>("#ws-path-input");
+      if (wsEl) draft.workspacePath = wsEl.value.trim();
+    } else if (this.settingsTab === "general") {
+      const pt = this.root.querySelector<HTMLSelectElement>("#gen-planner-tier");
+      const mm = this.root.querySelector<HTMLInputElement>("#gen-mock-mode");
+      if (pt) draft.plannerTier = pt.value === "L1" ? "L1" : "L2";
+      if (mm) draft.mockMode = mm.checked;
+    }
+  }
 
-  document.getElementById("btn-browse-ws")?.addEventListener("click", async () => {
-    state.settingsBusy = true;
-    render();
+  private buildConfigPayloadFromDraft(draft: SettingsDraft): Record<string, unknown> {
+    const providersPayload = draft.providers.map((p) => ({
+      id: p.id,
+      name: p.name,
+      preset: p.preset,
+      base_url: p.base_url,
+      api_key_env: p.api_key_env,
+      ...(p.draft_api_key ? { api_key: p.draft_api_key } : {}),
+      ...(p.clear_api_key ? { clear_api_key: true } : {}),
+      models: p.models,
+      timeout_ms: p.timeout_ms,
+      compat: p.compat,
+    }));
+
+    const activeProv = draft.providers.find((p) => p.id === draft.selectedProviderId);
+    const payload: Record<string, unknown> = {
+      providers: providersPayload,
+      intent_provider_id: draft.intentProviderId,
+      intent_model: draft.intentModel,
+      l1_provider_id: draft.l1ProviderId,
+      l1_model: draft.l1Model,
+      l2_provider_id: draft.l2ProviderId,
+      l2_model: draft.l2Model,
+      planner_tier: draft.plannerTier,
+      permissions: draft.permissions,
+    };
+
+    // For trial backend (single-endpoint compat) also forward active provider URL/key
+    if (isTrialMode && activeProv) {
+      payload.base_url = activeProv.base_url;
+      if (activeProv.draft_api_key) payload.api_key = activeProv.draft_api_key;
+      payload.compat = activeProv.compat;
+      payload.mock_mode = draft.mockMode;
+    }
+    return payload;
+  }
+
+  private async saveSettings(): Promise<void> {
+    if (!this.settingsDraft) return;
+    this.syncSettingsInputsIntoDraft();
+    this.settingsSaving = true;
+    this.render();
     try {
-      const res = await api.browseWorkspace(state.draft.workspaceInput);
-      if (res.ok && res.workspace && !res.cancelled) {
-        state.workspace = res.workspace;
-        state.draft.workspaceInput = res.workspace.path;
-        if (res.recent_workspaces && state.userConfig) {
-          state.userConfig.recent_workspaces = res.recent_workspaces;
-        }
-        await refreshVfsSnapshot();
-        const s = await api.getState();
-        if (s) {
-          state.session = s;
-          if (s.proposal_md) state.proposalDraft = s.proposal_md;
-        }
-        state.settingsFeedback = `Workspace selected: ${res.workspace.path}`;
-      } else if (res.error) {
-        state.errorBanner = res.error;
+      const payload = this.buildConfigPayloadFromDraft(this.settingsDraft);
+      const res = await this.api.saveConfig(payload);
+      if (!res.ok) {
+        this.showToast(res.error ?? "Failed to save settings", true);
+      } else {
+        if (res.config) this.config = res.config;
+        this.activeTier = this.settingsDraft.plannerTier;
+        this.settingsOpen = false;
+        this.showToast("Settings saved.");
       }
     } finally {
-      state.settingsBusy = false;
-      render();
+      this.settingsSaving = false;
+      this.render();
     }
-  });
+  }
 
-  document.getElementById("btn-apply-ws")?.addEventListener("click", async () => {
-    const res = await api.setWorkspace(state.draft.workspaceInput.trim());
-    if (res.ok && res.workspace) {
-      state.workspace = res.workspace;
-      state.draft.workspaceInput = res.workspace.path;
-      if (res.recent_workspaces && state.userConfig) {
-        state.userConfig.recent_workspaces = res.recent_workspaces;
-      }
-      state.settingsFeedback = `Workspace updated: ${res.workspace.path}`;
-      state.errorBanner = "";
-    } else if (res.error) {
-      state.errorBanner = res.error;
-    }
-    render();
-  });
-
-  document.getElementById("btn-test-conn")?.addEventListener("click", async () => {
-    state.settingsBusy = true;
-    state.testResult = null;
-    render();
+  private async testSettingsConnection(): Promise<void> {
+    if (!this.settingsDraft) return;
+    this.syncSettingsInputsIntoDraft();
+    const prov = this.settingsDraft.providers.find((p) => p.id === this.settingsDraft?.selectedProviderId);
+    this.settingsTesting = true;
+    this.testResult = null;
+    this.render();
     try {
-      state.testResult = await api.testConnection({
-        ...buildConfigPayloadFromDraft(),
-        tier: "l2",
+      const payload = this.buildConfigPayloadFromDraft(this.settingsDraft);
+      this.testResult = await this.api.testConnection({
+        ...payload,
+        provider_id: prov?.id ?? "",
+        model: prov?.models[0] ?? this.settingsDraft.l2Model,
       });
     } catch (err) {
-      state.testResult = {
+      this.testResult = {
         ok: false,
         http_status: 0,
         latency_ms: 0,
-        model: state.draft.l2Model,
-        base_url: state.draft.baseUrl,
-        error: err instanceof Error ? err.message : "Test request failed",
+        model: prov?.models[0] ?? "",
+        base_url: prov?.base_url ?? "",
+        error: String(err),
       };
     } finally {
-      state.settingsBusy = false;
-      render();
+      this.settingsTesting = false;
+      this.render();
     }
-  });
-
-  document.getElementById("btn-save-settings")?.addEventListener("click", async () => {
-    state.settingsBusy = true;
-    state.settingsFeedback = "";
-    render();
-    try {
-      const res = await api.saveConfig(buildConfigPayloadFromDraft());
-      if (res.ok && res.config) {
-        syncDraftFromConfig(res.config, res.workspace);
-        state.settingsFeedback = isTrialMode
-          ? "Settings saved to sessionStorage (browser-only)."
-          : "Settings saved to OS user config.";
-        state.errorBanner = "";
-      } else if (res.error) {
-        state.errorBanner = res.error;
-      }
-    } finally {
-      state.settingsBusy = false;
-      render();
-    }
-  });
-}
-
-window.addEventListener("keydown", (ev) => {
-  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-    ev.preventDefault();
-    state.paletteOpen = !state.paletteOpen;
-    state.paletteQuery = "";
-    render();
-    return;
   }
-  if (ev.key === "Escape") {
-    if (state.paletteOpen || state.settingsOpen) {
-      state.paletteOpen = false;
-      state.settingsOpen = false;
-      render();
-    }
-    return;
-  }
-  const tag = (ev.target as HTMLElement | null)?.tagName;
-  if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
 
-  if (ev.key === ",") {
-    state.settingsOpen = !state.settingsOpen;
-    render();
-  } else if (ev.key === "1") {
-    state.layoutMode = "single";
-    state.drawerOpen = false;
-    render();
-  } else if (ev.key === "2") {
-    state.layoutMode = "split";
-    state.drawerOpen = false;
-    render();
-  } else if (ev.key === "3") {
-    state.layoutMode = "drawer";
-    state.drawerOpen = true;
-    render();
-  }
-});
-
-async function bootstrap(): Promise<void> {
-  render();
-  try {
-    const [cfgReply, initial] = await Promise.all([api.getConfig(), api.getState()]);
-    if (cfgReply.ok && cfgReply.config) {
-      syncDraftFromConfig(cfgReply.config, cfgReply.workspace);
-    }
-    if (initial) {
-      state.session = initial;
-      state.workspace = initial.workspace;
-      if (initial.proposal_md) {
-        state.proposalDraft = initial.proposal_md;
-      }
-      if (initial.busy) {
-        startPollingIfBusy();
+  private render(opts: { preserveScroll?: boolean; autoScrollFeed?: boolean } = {}): void {
+    // Capture focus & scroll positions before DOM swap
+    const activeId = document.activeElement?.id ?? "";
+    const prevScroll = new Map<string, number>();
+    if (opts.preserveScroll !== false) {
+      for (const id of ["main-feed-scroll", "intent-feed-scroll", "exec-feed-scroll"]) {
+        const el = this.root.querySelector<HTMLElement>(`#${id}`);
+        if (el) prevScroll.set(id, el.scrollTop);
       }
     }
-    await refreshVfsSnapshot();
-  } catch {
-    // Bridge may still be starting; SSE reconnects automatically.
+
+    const sidebarHtml = renderSidebar({
+      collapsed: this.sidebarCollapsed,
+      workspace: this.state?.workspace ?? null,
+      config: this.config,
+      sessions: this.sessions,
+      activeSessionId: this.state?.run_id ?? "",
+    });
+
+    const stageHtml = renderMainStage({
+      sidebarCollapsed: this.sidebarCollapsed,
+      inspectorOpen: this.insp.open,
+      stageMode: this.stageMode,
+      layoutMode: this.layoutMode,
+      activeTier: this.activeTier,
+      state: this.state,
+      config: this.config,
+      events: this.events,
+      streaming: this.streaming,
+      composerText: this.composerText,
+      popoverItems: this.popoverItems,
+      popoverIndex: this.popoverIndex,
+      connected: this.connected,
+      isTrial: isTrialMode,
+    });
+
+    const inspectorHtml = renderInspectorDrawer({
+      insp: this.insp,
+      state: this.state,
+      events: this.events,
+      isTrial: isTrialMode,
+    });
+
+    const settingsHtml =
+      this.settingsOpen && this.settingsDraft
+        ? renderSettingsModal({
+            open: true,
+            tab: this.settingsTab,
+            draft: this.settingsDraft,
+            config: this.config,
+            workspace: this.state?.workspace ?? null,
+            testResult: this.testResult,
+            testing: this.settingsTesting,
+            saving: this.settingsSaving,
+            isTrial: isTrialMode,
+          })
+        : "";
+
+    const paletteHtml = renderCommandPalette({
+      open: this.paletteOpen,
+      query: this.paletteQuery,
+      commands: this.getPaletteCommands(),
+      selectedIndex: this.paletteIndex,
+    });
+
+    this.root.innerHTML = `
+      <div class="app-shell">
+        ${sidebarHtml}
+        ${stageHtml}
+        ${inspectorHtml}
+      </div>
+      ${settingsHtml}
+      ${paletteHtml}
+      <div id="app-toast" class="toast ${this.toastText ? "" : "hidden"} ${this.toastIsErr ? "err" : ""}">${this.toastText}</div>
+    `;
+
+    this.bindDomEvents();
+
+    // Restore scroll or auto-scroll feeds to bottom
+    for (const id of ["main-feed-scroll", "intent-feed-scroll", "exec-feed-scroll"]) {
+      const el = this.root.querySelector<HTMLElement>(`#${id}`);
+      if (!el) continue;
+      if (opts.autoScrollFeed) {
+        el.scrollTop = el.scrollHeight;
+      } else if (prevScroll.has(id)) {
+        el.scrollTop = prevScroll.get(id) ?? 0;
+      }
+    }
+
+    // Auto-size composer textarea & restore focus if typing
+    const ta = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+    if (ta) {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.min(180, Math.max(24, ta.scrollHeight))}px`;
+      if (activeId === "composer-input") {
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+      }
+    }
+    if (activeId === "palette-input") {
+      const pi = this.root.querySelector<HTMLInputElement>("#palette-input");
+      if (pi) {
+        pi.focus();
+        pi.selectionStart = pi.selectionEnd = pi.value.length;
+      }
+    }
   }
 
-  api.connectEvents(
-    (ev) => {
-      if (!state.events.some((existing) => existing.seq === ev.seq && existing.run_id === ev.run_id)) {
-        state.events.push(ev);
-        if (AUTO_EXPAND_EVENTS.has(ev.type)) {
-          state.expandedSeqs.add(ev.seq);
+  private bindDomEvents(): void {
+    // Sidebar controls
+    this.root.querySelector("#btn-collapse-sidebar")?.addEventListener("click", () => {
+      this.sidebarCollapsed = true;
+      this.render();
+    });
+    this.root.querySelector("#btn-expand-sidebar")?.addEventListener("click", () => {
+      this.sidebarCollapsed = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-new-session")?.addEventListener("click", () => {
+      void this.createNewSession();
+    });
+    this.root.querySelector("#btn-open-settings")?.addEventListener("click", () => {
+      this.openSettings("models");
+    });
+    this.root.querySelector("#btn-hero-configure")?.addEventListener("click", () => {
+      this.openSettings("models");
+    });
+    this.root.querySelector("#btn-open-palette")?.addEventListener("click", () => {
+      this.paletteOpen = true;
+      this.paletteQuery = "";
+      this.paletteIndex = 0;
+      this.render();
+      this.root.querySelector<HTMLInputElement>("#palette-input")?.focus();
+    });
+    this.root.querySelector("#btn-sidebar-browse")?.addEventListener("click", () => {
+      void this.browseWorkspace();
+    });
+    this.root.querySelector<HTMLSelectElement>("#sidebar-ws-select")?.addEventListener("change", (e) => {
+      const val = (e.currentTarget as HTMLSelectElement).value;
+      if (val) void this.switchWorkspace(val);
+    });
+
+    // Session items (load / rename / delete)
+    this.root.querySelectorAll<HTMLElement>("[data-load-session]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest("[data-rename-session]") || target.closest("[data-delete-session]")) return;
+        const id = el.dataset.loadSession;
+        if (id) void this.loadSession(id);
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-rename-session]").forEach((el) => {
+      el.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const id = el.dataset.renameSession;
+        if (!id) return;
+        const nextTitle = window.prompt("Rename session:");
+        if (!nextTitle?.trim()) return;
+        const res = await this.api.renameSession(id, nextTitle.trim());
+        if (!res.ok) this.showToast(res.error ?? "Rename failed", true);
+        await this.syncStateAndSessions();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-delete-session]").forEach((el) => {
+      el.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const id = el.dataset.deleteSession;
+        if (!id) return;
+        const res = await this.api.deleteSession(id);
+        if (!res.ok) this.showToast(res.error ?? "Delete failed", true);
+        await this.syncStateAndSessions();
+      });
+    });
+
+    // Topbar Mode & Layout switchers
+    this.root.querySelectorAll<HTMLElement>("[data-stage-mode]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.stageMode = el.dataset.stageMode === "execution" ? "execution" : "intent";
+        if (this.layoutMode === "drawer" && this.stageMode === "execution") {
+          this.layoutMode = "single";
         }
-        render();
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-layout-mode]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const m = el.dataset.layoutMode;
+        if (m === "single" || m === "split" || m === "drawer") {
+          this.layoutMode = m;
+          this.render();
+        }
+      });
+    });
+    this.root.querySelector("#btn-toggle-inspector")?.addEventListener("click", () => {
+      this.insp.open = !this.insp.open;
+      if (this.insp.open && this.insp.tab === "files") {
+        void this.refreshWorkspaceTree("").then(() => this.refreshWorkspaceGit()).then(() => this.render());
       }
-      // Refresh full state snapshot on milestone phase events
-      if (
-        ev.type === "prefilter_passed" ||
-        ev.type === "prefilter_rejected" ||
-        ev.type === "intent_audit_approved" ||
-        ev.type === "intent_audit_rejected" ||
-        ev.type === "escalated" ||
-        ev.type === "run_finished" ||
-        ev.type === "circuit_breaker_halt" ||
-        ev.type === "git_rollback"
-      ) {
-        void api.getState().then(async (s) => {
-          if (s) {
-            state.session = s;
-            await refreshVfsSnapshot();
-            render();
+      this.render();
+    });
+
+    // Stage workflow actions & starter chips
+    this.root.querySelectorAll<HTMLElement>("[data-starter]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const text = el.dataset.starter ?? "";
+        if (text) void this.sendChat(text, false);
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-open-doc]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const doc = el.dataset.openDoc === "plan" ? "plan" : "proposal";
+        this.openInspector("docs", { doc });
+      });
+    });
+    this.root.querySelector("#btn-push-proposal")?.addEventListener("click", () => void this.handlePushProposal());
+    this.root.querySelector("#btn-push-proposal-exec")?.addEventListener("click", () => void this.handlePushProposal());
+    this.root.querySelector("#btn-go-intent")?.addEventListener("click", () => {
+      this.stageMode = "intent";
+      this.render();
+    });
+    this.root.querySelector("#btn-approve-plan")?.addEventListener("click", () => void this.handleApprovePlan());
+    this.root.querySelector("#btn-reject-plan")?.addEventListener("click", () => void this.handleRejectPlan());
+    this.root.querySelector("#btn-escalate-l2")?.addEventListener("click", () => void this.handleEscalateL2());
+    this.root.querySelector("#btn-rollback")?.addEventListener("click", () => void this.handleRollback());
+    this.root.querySelector("#btn-rollback-done")?.addEventListener("click", () => void this.handleRollback());
+    this.root.querySelector("#btn-open-diff-drawer")?.addEventListener("click", () => {
+      this.openInspector("files", { gitDiff: true });
+    });
+
+    // Markdown copy buttons
+    this.root.querySelectorAll<HTMLElement>("[data-copy-code]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.copyCode ?? "";
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = "Copied";
+          window.setTimeout(() => (btn.textContent = "Copy"), 1400);
+        } catch {
+          this.showToast("Clipboard unavailable", true);
+        }
+      });
+    });
+
+    // Composer events
+    const composer = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+    if (composer) {
+      composer.addEventListener("input", () => {
+        this.composerText = composer.value;
+        composer.style.height = "auto";
+        composer.style.height = `${Math.min(180, Math.max(24, composer.scrollHeight))}px`;
+        const hadPop = this.popoverItems.length > 0;
+        this.computePopover(this.composerText);
+        if (hadPop || this.popoverItems.length > 0) {
+          this.render();
+        }
+      });
+      composer.addEventListener("keydown", (e) => {
+        if (this.popoverItems.length > 0) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            this.popoverIndex = (this.popoverIndex + 1) % this.popoverItems.length;
+            this.render();
+            return;
           }
-        });
-      }
-    },
-    (connected) => {
-      state.connected = connected;
-      render();
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            this.popoverIndex = (this.popoverIndex - 1 + this.popoverItems.length) % this.popoverItems.length;
+            this.render();
+            return;
+          }
+          if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+            e.preventDefault();
+            this.applyPopoverSelection(this.popoverIndex);
+            return;
+          }
+          if (e.key === "Escape") {
+            this.popoverItems = [];
+            this.render();
+            return;
+          }
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          if (!this.state?.busy) {
+            void this.sendChat(this.composerText, false);
+          }
+        }
+      });
     }
-  );
-  render();
+    this.root.querySelectorAll<HTMLElement>("[data-pop-idx]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.applyPopoverSelection(Number(el.dataset.popIdx ?? "0"));
+      });
+    });
+    this.root.querySelector<HTMLSelectElement>("#composer-tier-select")?.addEventListener("change", (e) => {
+      this.activeTier = (e.currentTarget as HTMLSelectElement).value === "L1" ? "L1" : "L2";
+      this.render();
+    });
+    this.root.querySelector("#btn-send-msg")?.addEventListener("click", () => {
+      void this.sendChat(this.composerText, false);
+    });
+    this.root.querySelector("#btn-draft-proposal")?.addEventListener("click", () => {
+      void this.sendChat(this.composerText, true);
+    });
+    this.root.querySelector("#btn-stop-run")?.addEventListener("click", async () => {
+      await this.api.stopRun();
+      this.showToast("Stop requested.");
+    });
+
+    // Inspector Drawer controls
+    this.root.querySelector("#btn-close-inspector")?.addEventListener("click", () => {
+      this.insp.open = false;
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-insp-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const t = el.dataset.inspTab;
+        if (t === "files" || t === "docs" || t === "trajectory") {
+          this.openInspector(t);
+        }
+      });
+    });
+    this.root.querySelector("#btn-files-mode")?.addEventListener("click", () => {
+      this.insp.showGitDiff = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-gitdiff-mode")?.addEventListener("click", async () => {
+      this.insp.showGitDiff = true;
+      await this.refreshWorkspaceGit();
+      this.render();
+    });
+    this.root.querySelector("#btn-refresh-tree")?.addEventListener("click", async () => {
+      await this.refreshWorkspaceTree("");
+      await this.refreshWorkspaceGit();
+      this.render();
+    });
+    this.root.querySelector("#btn-export-zip")?.addEventListener("click", async () => {
+      if (!this.api.exportWorkspaceZip) return;
+      const { filename, blob } = await this.api.exportWorkspaceZip();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-toggle-dir]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const p = el.dataset.toggleDir ?? "";
+        if (this.insp.expandedDirs.has(p)) {
+          this.insp.expandedDirs.delete(p);
+        } else {
+          this.insp.expandedDirs.add(p);
+          if (!this.insp.treeByPath[p]) {
+            await this.refreshWorkspaceTree(p);
+          }
+        }
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-open-file]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const p = el.dataset.openFile;
+        if (p) void this.openWorkspaceFile(p);
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-mention-file]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const p = el.dataset.mentionFile;
+        if (!p) return;
+        this.composerText = `${this.composerText}${this.composerText && !this.composerText.endsWith(" ") ? " " : ""}@${p} `;
+        this.render();
+        this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+      });
+    });
+
+    // Docs tab controls
+    this.root.querySelectorAll<HTMLElement>("[data-doc-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.insp.activeDoc = el.dataset.docTab === "plan" ? "plan" : "proposal";
+        this.insp.editingDoc = false;
+        this.render();
+      });
+    });
+    this.root.querySelector("#btn-edit-doc")?.addEventListener("click", () => {
+      this.insp.docDraft =
+        this.insp.activeDoc === "proposal" ? (this.state?.proposal_md ?? "") : (this.state?.plan_md ?? "");
+      this.insp.editingDoc = true;
+      this.render();
+    });
+    this.root.querySelector("#btn-cancel-doc")?.addEventListener("click", () => {
+      this.insp.editingDoc = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-save-doc")?.addEventListener("click", async () => {
+      const ta = this.root.querySelector<HTMLTextAreaElement>("#docs-editor-ta");
+      const content = ta?.value ?? this.insp.docDraft;
+      const res = await this.api.saveDoc(this.insp.activeDoc, content);
+      if (!res.ok) {
+        this.showToast(res.error ?? "Failed to save doc", true);
+        return;
+      }
+      if (res.state) this.state = res.state;
+      this.insp.editingDoc = false;
+      this.showToast(`Saved ${this.insp.activeDoc}.md`);
+      this.render();
+    });
+    this.root.querySelector("#btn-doc-push")?.addEventListener("click", () => void this.handlePushProposal());
+    this.root.querySelector("#btn-doc-verify")?.addEventListener("click", async () => {
+      const res = await this.api.verifyPlan(this.state?.plan_md);
+      if (res.state) this.state = res.state;
+      this.showToast(res.ok ? "Plan verification complete" : (res.error ?? "Verify failed"), !res.ok);
+      this.render();
+    });
+
+    // Settings Modal events
+    this.root.querySelector("#settings-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.settingsOpen = false;
+        this.render();
+      }
+    });
+    this.root.querySelector("#btn-close-settings")?.addEventListener("click", () => {
+      this.settingsOpen = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-cancel-settings")?.addEventListener("click", () => {
+      this.settingsOpen = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-save-settings")?.addEventListener("click", () => void this.saveSettings());
+    this.root.querySelectorAll<HTMLElement>("[data-settings-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.syncSettingsInputsIntoDraft();
+        const t = el.dataset.settingsTab;
+        if (t === "models" || t === "permissions" || t === "workspace" || t === "general") {
+          this.settingsTab = t;
+          this.render();
+        }
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-select-provider]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.syncSettingsInputsIntoDraft();
+        if (this.settingsDraft && el.dataset.selectProvider) {
+          this.settingsDraft.selectedProviderId = el.dataset.selectProvider;
+          this.testResult = null;
+          this.render();
+        }
+      });
+    });
+    this.root.querySelector<HTMLSelectElement>("#add-provider-preset")?.addEventListener("change", (e) => {
+      const presetKey = (e.currentTarget as HTMLSelectElement).value;
+      if (!presetKey || !this.settingsDraft) return;
+      this.syncSettingsInputsIntoDraft();
+      const preset = PROVIDER_PRESETS.find((p) => p.preset === presetKey);
+      if (!preset) return;
+      const newId = `${preset.id}-${Date.now().toString(36).slice(-4)}`;
+      this.settingsDraft.providers.push({
+        id: newId,
+        name: preset.name,
+        preset: preset.preset,
+        base_url: preset.base_url,
+        api_key_env: preset.api_key_env,
+        has_api_key: false,
+        api_key_source: "none",
+        api_key_masked: "",
+        models: [...preset.models],
+        timeout_ms: 60000,
+        compat: {
+          supports_developer_role: preset.supports_developer_role,
+          max_tokens_field: preset.max_tokens_field,
+          thinking_format: preset.thinking_format,
+        },
+      });
+      this.settingsDraft.selectedProviderId = newId;
+      this.render();
+    });
+    this.root.querySelector("#btn-remove-provider")?.addEventListener("click", () => {
+      if (!this.settingsDraft || this.settingsDraft.providers.length <= 1) return;
+      this.settingsDraft.providers = this.settingsDraft.providers.filter(
+        (p) => p.id !== this.settingsDraft?.selectedProviderId
+      );
+      this.settingsDraft.selectedProviderId = this.settingsDraft.providers[0]?.id ?? "";
+      this.render();
+    });
+    this.root.querySelector("#btn-apply-all-roles")?.addEventListener("click", () => {
+      if (!this.settingsDraft) return;
+      this.syncSettingsInputsIntoDraft();
+      const prov = this.settingsDraft.providers.find((p) => p.id === this.settingsDraft?.selectedProviderId);
+      if (!prov) return;
+      this.settingsDraft.intentProviderId = prov.id;
+      this.settingsDraft.l1ProviderId = prov.id;
+      this.settingsDraft.l2ProviderId = prov.id;
+      if (prov.models[0]) {
+        this.settingsDraft.l1Model = prov.models[0];
+        this.settingsDraft.intentModel = prov.models[prov.models.length - 1] ?? prov.models[0];
+        this.settingsDraft.l2Model = prov.models[prov.models.length - 1] ?? prov.models[0];
+      }
+      this.showToast(`Assigned ${prov.name} to Intent, L1, and L2.`);
+      this.render();
+    });
+    this.root.querySelector("#btn-test-conn")?.addEventListener("click", () => void this.testSettingsConnection());
+    this.root.querySelector("#btn-add-allow")?.addEventListener("click", () => {
+      const inp = this.root.querySelector<HTMLInputElement>("#new-allow-cmd");
+      const val = inp?.value.trim();
+      if (!val || !this.settingsDraft) return;
+      this.syncSettingsInputsIntoDraft();
+      if (!this.settingsDraft.permissions.executing_allowlist.includes(val)) {
+        this.settingsDraft.permissions.executing_allowlist.push(val);
+      }
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-remove-allow]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (!this.settingsDraft) return;
+        this.syncSettingsInputsIntoDraft();
+        const idx = Number(el.dataset.removeAllow ?? "-1");
+        if (idx >= 0) {
+          this.settingsDraft.permissions.executing_allowlist.splice(idx, 1);
+          this.render();
+        }
+      });
+    });
+    this.root.querySelector("#btn-ws-browse")?.addEventListener("click", () => void this.browseWorkspace());
+    this.root.querySelector("#btn-ws-apply")?.addEventListener("click", () => {
+      const inp = this.root.querySelector<HTMLInputElement>("#ws-path-input");
+      const val = inp?.value.trim();
+      if (val) void this.switchWorkspace(val);
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-pick-recent]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const p = el.dataset.pickRecent;
+        if (p) void this.switchWorkspace(p);
+      });
+    });
+
+    // Command Palette events
+    this.root.querySelector("#palette-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.paletteOpen = false;
+        this.render();
+      }
+    });
+    const palInp = this.root.querySelector<HTMLInputElement>("#palette-input");
+    if (palInp) {
+      palInp.addEventListener("input", () => {
+        this.paletteQuery = palInp.value;
+        this.paletteIndex = 0;
+        this.render();
+      });
+      palInp.addEventListener("keydown", (e) => {
+        const q = this.paletteQuery.trim().toLowerCase();
+        const list = this.getPaletteCommands().filter((c) => !q || c.title.toLowerCase().includes(q));
+        if (e.key === "ArrowDown" && list.length > 0) {
+          e.preventDefault();
+          this.paletteIndex = (this.paletteIndex + 1) % list.length;
+          this.render();
+        } else if (e.key === "ArrowUp" && list.length > 0) {
+          e.preventDefault();
+          this.paletteIndex = (this.paletteIndex - 1 + list.length) % list.length;
+          this.render();
+        } else if (e.key === "Enter" && list[this.paletteIndex]) {
+          e.preventDefault();
+          const cmd = list[this.paletteIndex];
+          this.paletteOpen = false;
+          this.render();
+          void cmd?.run();
+        }
+      });
+    }
+    this.root.querySelectorAll<HTMLElement>("[data-palette-id]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const id = el.dataset.paletteId;
+        const cmd = this.getPaletteCommands().find((c) => c.id === id);
+        this.paletteOpen = false;
+        this.render();
+        void cmd?.run();
+      });
+    });
+  }
 }
 
-void bootstrap();
+const appRoot = document.querySelector<HTMLElement>("#app");
+if (appRoot) {
+  new ThermalWorkbenchApp(appRoot);
+}
