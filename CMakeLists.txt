@@ -88,6 +88,7 @@ add_library(thermal_core STATIC
     core/src/config.cpp
     core/src/git_manager.cpp
     core/src/harness.cpp
+    core/src/http_server.cpp
     core/src/intent_audit.cpp
     core/src/jsonl_log.cpp
     core/src/openai_client.cpp
@@ -153,4 +154,8 @@ if(BUILD_TESTING)
     add_executable(test_headless_e2e tests/test_headless_e2e.cpp)
     target_link_libraries(test_headless_e2e PRIVATE thermal_core thermal_warnings)
     add_test(NAME headless_e2e COMMAND test_headless_e2e)
+
+    add_executable(test_http_sse_bridge tests/test_http_sse_bridge.cpp)
+    target_link_libraries(test_http_sse_bridge PRIVATE thermal_core thermal_warnings)
+    add_test(NAME http_sse_bridge COMMAND test_http_sse_bridge)
 endif()

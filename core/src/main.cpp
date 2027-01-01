@@ -11,6 +11,7 @@
 
 #include "thermal/config.hpp"
 #include "thermal/harness.hpp"
+#include "thermal/http_server.hpp"
 #include "thermal/openai_client.hpp"
 #include "thermal/phase.hpp"
 #include "thermal/sandbox.hpp"
@@ -217,6 +218,37 @@ int main(int argc, char** argv) {
 
     if (cmd == "run") {
         return cmd_run(argc, argv);
+    }
+
+    if (cmd == "serve") {
+        int port = 7788;
+        std::filesystem::path config_path;
+        std::filesystem::path workspace_override;
+        bool mock_mode = true;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--port" && i + 1 < argc) {
+                port = std::stoi(argv[++i]);
+            } else if (arg == "--config" && i + 1 < argc) {
+                config_path = argv[++i];
+            } else if (arg == "--workspace" && i + 1 < argc) {
+                workspace_override = argv[++i];
+            } else if (arg == "--live") {
+                mock_mode = false;
+            }
+        }
+        thermal::RunConfig cfg{};
+        if (!config_path.empty()) {
+            cfg = thermal::RunConfig::load_from_file(config_path);
+        }
+        if (!workspace_override.empty()) {
+            cfg.workspace_root = std::filesystem::weakly_canonical(workspace_override);
+        }
+        cfg.mock_mode = mock_mode;
+        const auto shell_dist = std::filesystem::current_path() / "shell" / "dist";
+        thermal::ThermalHttpServer srv(cfg, std::filesystem::exists(shell_dist) ? shell_dist : std::filesystem::path{});
+        std::cout << "Thermal HTTP+SSE bridge listening on http://127.0.0.1:" << port << '\n';
+        return srv.serve_blocking(port) > 0 ? 0 : 1;
     }
 
     std::cerr << "Unknown or not-yet-implemented subcommand: " << cmd << '\n';
