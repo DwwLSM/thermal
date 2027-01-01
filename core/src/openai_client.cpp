@@ -240,7 +240,9 @@ LlmResponse OpenAiCompatClient::chat_complete(
     httplib::Headers headers{
         {"Accept", "application/json"},
     };
-    const std::string api_key = get_env_string(endpoint.api_key_env);
+    const std::string api_key = !endpoint.api_key.empty()
+        ? endpoint.api_key
+        : get_env_string(endpoint.api_key_env);
     if (!api_key.empty()) {
         headers.emplace("Authorization", "Bearer " + api_key);
     }

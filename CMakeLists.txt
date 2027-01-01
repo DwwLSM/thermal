@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(thermal VERSION 0.1.0 LANGUAGES CXX)
+project(thermal VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,7 +57,7 @@ if(WIN32)
         WIN32_LEAN_AND_MEAN
         _WIN32_WINNT=0x0A00
     )
-    target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32)
+    target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32 shell32 ole32 uuid)
 endif()
 
 # Shared strict compiler options interface
@@ -96,6 +96,7 @@ add_library(thermal_core STATIC
     core/src/prefilter.cpp
     core/src/sandbox.cpp
     core/src/tools.cpp
+    core/src/user_settings.cpp
 )
 
 target_include_directories(thermal_core PUBLIC
@@ -164,4 +165,8 @@ if(BUILD_TESTING)
     target_compile_definitions(test_bench PRIVATE THERMAL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(test_bench PRIVATE thermal_core thermal_warnings)
     add_test(NAME bench_smoke COMMAND test_bench)
+
+    add_executable(test_user_settings tests/test_user_settings.cpp)
+    target_link_libraries(test_user_settings PRIVATE thermal_core thermal_warnings)
+    add_test(NAME user_settings COMMAND test_user_settings)
 endif()

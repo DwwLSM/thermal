@@ -1,6 +1,6 @@
-# Thermal (`v0.1.0`)
+# Thermal (`v0.1.1`)
 
-**Thermal** (under **UpwardOps**) is a deterministic C++23 coding-agent harness paired with a minimalist TypeScript local Web Shell. It enforces compile-time tier and phase invariants, bidirectional `plan.md` verification against `proposal.md`, read-before-edit and allowlist gates, Git snapshot/rollback, and append-only JSONL observability.
+**Thermal** (under **UpwardOps**) is a deterministic C++23 coding-agent harness paired with a minimalist TypeScript local Web Workbench (`thermal-shell`). Double-clicking `thermal.exe` launches the local workbench (`127.0.0.1:7788..7798`) and opens the UI automatically—with in-UI OpenAI-compatible settings, connection testing, native workspace folder picking, conversational Intent scoping, compile-time tier/phase invariants, bidirectional `plan.md` verification, Git rollback, and append-only JSONL observability.
 
 ## Architecture
 
@@ -61,14 +61,21 @@ Copy `thermal.example.json` to `thermal.local.json`, configure `l1` and `l2` end
 ./build/thermal run --proposal proposal.md --config thermal.local.json
 ```
 
-### 3. Local HTTP + SSE Bridge & Web Shell
+### 3. Local Workbench (Zero-Friction Launch)
+
+Double-click `thermal.exe` (or run `./build/thermal` with no arguments):
+- Automatically binds the first free port in `127.0.0.1:7788..7798`
+- Resolves `shell/dist/` relative to the `thermal.exe` binary directory
+- Opens your default browser automatically (pass `--no-open` to stay headless)
+- Stores user settings outside your Git repositories in `%LOCALAPPDATA%\Thermal\config.json` (Windows) or `~/.config/thermal/config.json` (Unix)
+
+Inside the UI, click the workspace/model pill (or press `Cmd/Ctrl+K` / `,`) to configure Base URL, API Key, L1/L2 models, run **Test Connection**, and browse for a target Git workspace. Press `1`/`2`/`3` or `Cmd/Ctrl+K` to switch between Single-Pane Focus, Split View, and Slide-Over Drawer.
+
+Headless bridge mode is also available:
 
 ```bash
-# Start local bridge strictly on 127.0.0.1:7788 (serves shell/dist automatically when built)
-./build/thermal serve --port 7788
+./build/thermal serve --port 7788 --no-open
 ```
-
-Open `http://127.0.0.1:7788` (or run `cd shell && pnpm dev` for Vite hot reload). Press `Cmd/Ctrl+K` for layout switching and secondary controls.
 
 ### 4. Paired Benchmark Harness (`L1-only` vs. `L1+L2 Escalation`)
 

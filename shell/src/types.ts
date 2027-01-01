@@ -47,17 +47,90 @@ export interface EscalationReport {
   blocker: string;
 }
 
+export interface WorkspaceInfo {
+  path: string;
+  exists: boolean;
+  is_git_repo: boolean;
+  is_clean: boolean;
+  branch: string;
+}
+
+export interface IntentChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  ts: string;
+}
+
+export interface EndpointCompat {
+  supports_developer_role: boolean;
+  max_tokens_field: string;
+  thinking_format: string;
+}
+
+export interface MaskedEndpointConfig {
+  base_url: string;
+  api_key_env: string;
+  has_api_key: boolean;
+  api_key_source: "config" | "env" | "none";
+  api_key_masked: string;
+  model: string;
+  timeout_ms: number;
+  compat: EndpointCompat;
+}
+
+export interface MaskedUserConfig {
+  config_path: string;
+  l1: MaskedEndpointConfig;
+  l2: MaskedEndpointConfig;
+  planner_tier: "L1" | "L2";
+  workspace_path: string;
+  recent_workspaces: string[];
+  mock_mode: boolean;
+}
+
+export interface ConfigReply {
+  ok: boolean;
+  error?: string;
+  config?: MaskedUserConfig;
+  workspace?: WorkspaceInfo;
+}
+
+export interface ConfigTestReply {
+  ok: boolean;
+  http_status: number;
+  latency_ms: number;
+  model: string;
+  base_url: string;
+  reply_preview?: string;
+  error?: string;
+}
+
+export interface WorkspaceReply {
+  ok: boolean;
+  error?: string;
+  supported?: boolean;
+  cancelled?: boolean;
+  workspace?: WorkspaceInfo;
+  recent_workspaces?: string[];
+}
+
 export interface SessionState {
   run_id: string;
   phase: string;
   tier: string;
+  busy: boolean;
+  status_message: string;
   proposal_md: string;
   plan_md: string;
+  diff_preview: string;
   jsonl_log_path: string;
   diff_artifact_path: string;
   plan_rejections: number;
   conflict_demo: boolean;
+  mock_mode: boolean;
   can_rollback: boolean;
+  workspace: WorkspaceInfo;
+  intent_messages: IntentChatMessage[];
   telemetry: RunTelemetry;
   prefilter?: PreFilterState;
   intent_audit?: IntentAuditState;
@@ -67,5 +140,7 @@ export interface SessionState {
 export interface ApiReply {
   ok: boolean;
   error?: string;
+  reply?: string;
+  proposal_updated?: boolean;
   state?: SessionState;
 }

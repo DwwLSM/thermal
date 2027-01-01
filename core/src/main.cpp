@@ -1,10 +1,20 @@
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -17,19 +27,80 @@
 #include "thermal/phase.hpp"
 #include "thermal/sandbox.hpp"
 #include "thermal/tier.hpp"
+#include "thermal/user_settings.hpp"
 
 namespace {
 
+constexpr const char* kThermalVersion = "0.1.1";
+
 void print_usage() {
     std::cout
-        << "thermal v0.1.0 — Deterministic C++23 Agent Harness\n"
+        << "thermal v" << kThermalVersion << " — Deterministic C++23 Agent Harness & Local Workbench\n"
         << "Usage:\n"
+        << "  thermal                        Launch local workbench (127.0.0.1:7788..7798) and open browser\n"
+        << "  thermal --no-open              Launch local workbench without opening browser\n"
         << "  thermal --version\n"
         << "  thermal --help\n"
         << "  thermal run --proposal <path> [--config <path>] [--workspace <dir>] [--mock] "
            "[--demo-conflict] [--elevate-on-conflict] [--no-rollback]\n"
-        << "  thermal serve [--port <port>] [--config <path>]\n"
+        << "  thermal serve [--port <port>] [--no-open] [--open] [--config <path>] [--workspace <dir>] [--mock]\n"
         << "  thermal bench --suite <path>\n";
+}
+
+std::filesystem::path get_executable_dir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len > 0 && len < std::size(buf)) {
+        return std::filesystem::path(buf).parent_path();
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size > 0) {
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+            return std::filesystem::weakly_canonical(buf).parent_path();
+        }
+    }
+#else
+    char buf[4096]{};
+    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return std::filesystem::path(buf).parent_path();
+    }
+#endif
+    return std::filesystem::current_path();
+}
+
+// Resolve shell/dist strictly relative to the thermal.exe binary directory first.
+std::filesystem::path resolve_shell_dist_dir() {
+    const auto exe_dir = get_executable_dir();
+    const std::vector<std::filesystem::path> candidates = {
+        exe_dir / "shell" / "dist",
+        exe_dir.parent_path() / "shell" / "dist",
+        std::filesystem::current_path() / "shell" / "dist",
+    };
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c / "index.html", ec)) {
+            return std::filesystem::weakly_canonical(c, ec);
+        }
+    }
+    return {};
+}
+
+void open_url_in_browser(const std::string& url) {
+#ifdef _WIN32
+    ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    const std::string cmd = "open \"" + url + "\" >/dev/null 2>&1 &";
+    (void)std::system(cmd.c_str());
+#else
+    const std::string cmd = "xdg-open \"" + url + "\" >/dev/null 2>&1 &";
+    (void)std::system(cmd.c_str());
+#endif
 }
 
 void write_text_file(const std::filesystem::path& p, const std::string& content) {
@@ -71,7 +142,6 @@ std::filesystem::path seed_isolated_mock_workspace(
                     "assert add(2, 3) == 5, f'Expected 5, got {add(2, 3)}'\n"
                     "print('test_calc PASSED')\n");
 
-    // Initialize an isolated git repo so baseline snapshot & rollback execute for real.
     thermal::AllowlistSandbox sb;
     thermal::LocalCommandRunner runner(sb);
     const std::vector<std::string> git_allow = {"git"};
@@ -83,12 +153,60 @@ std::filesystem::path seed_isolated_mock_workspace(
         (void)runner.run(req, git_allow);
     };
     run_git("init -b main");
+    run_git("config core.autocrlf false");
     run_git("config user.name thermal-mock");
     run_git("config user.email thermal-mock@local");
     run_git("add -A");
     run_git("commit -m baseline");
 
     return ws;
+}
+
+int launch_workbench(
+    int start_port,
+    int end_port,
+    bool open_browser,
+    const std::filesystem::path& config_path,
+    const std::filesystem::path& workspace_override,
+    bool force_mock) {
+    thermal::RunConfig cfg{};
+    if (!config_path.empty()) {
+        try {
+            cfg = thermal::RunConfig::load_from_file(config_path);
+        } catch (const std::exception& ex) {
+            std::cerr << "Error loading config: " << ex.what() << '\n';
+            return 2;
+        }
+    }
+    if (!workspace_override.empty()) {
+        cfg.workspace_root = std::filesystem::weakly_canonical(workspace_override);
+    }
+    if (force_mock) {
+        cfg.mock_mode = true;
+    }
+
+    const auto shell_dist = resolve_shell_dist_dir();
+    thermal::ThermalHttpServer srv(cfg, shell_dist);
+
+    const int bound = srv.serve_blocking_range(start_port, end_port, [&](int actual_port) {
+        const std::string url = "http://127.0.0.1:" + std::to_string(actual_port);
+        std::cout << "Thermal v" << kThermalVersion << " listening on " << url << '\n';
+        if (!shell_dist.empty()) {
+            std::cout << "Web Shell assets: " << shell_dist.generic_string() << '\n';
+        }
+        std::cout << "User settings: " << thermal::UserSettings::default_config_path().generic_string()
+                  << std::endl;
+        if (open_browser) {
+            open_url_in_browser(url);
+        }
+    });
+
+    if (bound <= 0) {
+        std::cerr << "Error: Unable to bind any port on 127.0.0.1 in range "
+                  << start_port << ".." << end_port << '\n';
+        return 1;
+    }
+    return 0;
 }
 
 int cmd_run(int argc, char** argv) {
@@ -135,6 +253,8 @@ int cmd_run(int argc, char** argv) {
             std::cerr << "Error loading config: " << ex.what() << '\n';
             return 2;
         }
+    } else if (std::filesystem::exists(thermal::UserSettings::default_config_path())) {
+        cfg = thermal::UserSettings::load().to_run_config(cfg);
     }
     cfg.mock_mode = cfg.mock_mode || mock_mode;
 
@@ -179,6 +299,11 @@ int cmd_run(int argc, char** argv) {
 
     if (!temp_mock_ws.empty()) {
         std::error_code ec;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(temp_mock_ws, ec)) {
+            std::filesystem::permissions(
+                entry.path(), std::filesystem::perms::owner_write,
+                std::filesystem::perm_options::add, ec);
+        }
         std::filesystem::remove_all(temp_mock_ws, ec);
     }
     return res.exit_code;
@@ -187,16 +312,32 @@ int cmd_run(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        print_usage();
-        return 0;
+    // Zero-friction double-click launch: argc == 1 starts local workbench on 127.0.0.1:7788..7798
+    // and opens the default browser.
+    if (argc == 1) {
+        return launch_workbench(7788, 7798, true, {}, {}, false);
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "--no-open") {
+        int port = -1;
+        bool force_mock = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--port" && i + 1 < argc) {
+                port = std::stoi(argv[++i]);
+            } else if (arg == "--mock") {
+                force_mock = true;
+            }
+        }
+        return launch_workbench(port > 0 ? port : 7788, port > 0 ? port : 7798,
+                                false, {}, {}, force_mock);
+    }
+
     if (cmd == "--version" || cmd == "-v") {
         nlohmann::json info{
             {"name", "thermal"},
-            {"version", "0.1.0"},
+            {"version", kThermalVersion},
             {"cpp_standard", __cplusplus},
             {"openssl_enabled", true},
             {"default_planner_tier", std::string(thermal::to_string(thermal::RunConfig{}.planner_tier))},
@@ -222,34 +363,36 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve") {
-        int port = 7788;
+        int explicit_port = -1;
         std::filesystem::path config_path;
         std::filesystem::path workspace_override;
-        bool mock_mode = true;
+        bool open_browser = false;
+        bool force_mock = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--port" && i + 1 < argc) {
-                port = std::stoi(argv[++i]);
+                explicit_port = std::stoi(argv[++i]);
             } else if (arg == "--config" && i + 1 < argc) {
                 config_path = argv[++i];
             } else if (arg == "--workspace" && i + 1 < argc) {
                 workspace_override = argv[++i];
+            } else if (arg == "--no-open") {
+                open_browser = false;
+            } else if (arg == "--open") {
+                open_browser = true;
+            } else if (arg == "--mock") {
+                force_mock = true;
             } else if (arg == "--live") {
-                mock_mode = false;
+                force_mock = false;
             }
         }
-        thermal::RunConfig cfg{};
-        if (!config_path.empty()) {
-            cfg = thermal::RunConfig::load_from_file(config_path);
-        }
-        if (!workspace_override.empty()) {
-            cfg.workspace_root = std::filesystem::weakly_canonical(workspace_override);
-        }
-        cfg.mock_mode = mock_mode;
-        const auto shell_dist = std::filesystem::current_path() / "shell" / "dist";
-        thermal::ThermalHttpServer srv(cfg, std::filesystem::exists(shell_dist) ? shell_dist : std::filesystem::path{});
-        std::cout << "Thermal HTTP+SSE bridge listening on http://127.0.0.1:" << port << '\n';
-        return srv.serve_blocking(port) > 0 ? 0 : 1;
+        return launch_workbench(
+            explicit_port > 0 ? explicit_port : 7788,
+            explicit_port > 0 ? explicit_port : 7798,
+            open_browser,
+            config_path,
+            workspace_override,
+            force_mock);
     }
 
     if (cmd == "bench") {
@@ -281,6 +424,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cerr << "Unknown or not-yet-implemented subcommand: " << cmd << '\n';
+    std::cerr << "Unknown subcommand: " << cmd << '\n';
+    print_usage();
     return 2;
 }

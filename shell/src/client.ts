@@ -1,4 +1,11 @@
-import type { ApiReply, EventRecord, SessionState } from "./types";
+import type {
+  ApiReply,
+  ConfigReply,
+  ConfigTestReply,
+  EventRecord,
+  SessionState,
+  WorkspaceReply,
+} from "./types";
 
 export class ThermalApiClient {
   private readonly baseUrl: string;
@@ -14,28 +21,68 @@ export class ThermalApiClient {
     return data.state ?? null;
   }
 
-  async pushProposal(content: string, conflictDemo: boolean): Promise<ApiReply> {
-    return this.post("/api/proposal", { content, conflict_demo: conflictDemo });
+  async getConfig(): Promise<ConfigReply> {
+    const res = await fetch(`${this.baseUrl}/api/config`);
+    return (await res.json()) as ConfigReply;
+  }
+
+  async saveConfig(payload: Record<string, unknown>): Promise<ConfigReply> {
+    return this.post<ConfigReply>("/api/config", payload);
+  }
+
+  async testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
+    return this.post<ConfigTestReply>("/api/config/test", payload);
+  }
+
+  async setWorkspace(path: string): Promise<WorkspaceReply> {
+    return this.post<WorkspaceReply>("/api/workspace", { path });
+  }
+
+  async browseWorkspace(initialDir?: string): Promise<WorkspaceReply> {
+    return this.post<WorkspaceReply>("/api/workspace/browse", initialDir ? { initial_dir: initialDir } : {});
+  }
+
+  async intentChat(
+    message: string,
+    options: { reset?: boolean; generate_proposal?: boolean } = {}
+  ): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/intent/chat", {
+      message,
+      reset: options.reset ?? false,
+      generate_proposal: options.generate_proposal ?? false,
+    });
+  }
+
+  async pushProposal(
+    content: string,
+    options: { conflictDemo: boolean; mockMode: boolean; async?: boolean }
+  ): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/proposal", {
+      content,
+      conflict_demo: options.conflictDemo,
+      mock_mode: options.mockMode,
+      async: options.async ?? true,
+    });
   }
 
   async verifyPlan(planMd?: string): Promise<ApiReply> {
-    return this.post("/api/verify", planMd !== undefined ? { plan_md: planMd } : {});
+    return this.post<ApiReply>("/api/verify", planMd !== undefined ? { plan_md: planMd } : {});
   }
 
-  async approvePlan(): Promise<ApiReply> {
-    return this.post("/api/plan/approve", {});
+  async approvePlan(asyncRun = true): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/plan/approve", { async: asyncRun });
   }
 
   async rejectPlan(reason: string): Promise<ApiReply> {
-    return this.post("/api/plan/reject", { reason });
+    return this.post<ApiReply>("/api/plan/reject", { reason });
   }
 
-  async escalateToL2(): Promise<ApiReply> {
-    return this.post("/api/escalate/l2", {});
+  async escalateToL2(asyncRun = true): Promise<ApiReply> {
+    return this.post<ApiReply>("/api/escalate/l2", { async: asyncRun });
   }
 
   async rollback(): Promise<ApiReply> {
-    return this.post("/api/rollback", {});
+    return this.post<ApiReply>("/api/rollback", {});
   }
 
   connectEvents(
@@ -47,7 +94,10 @@ export class ThermalApiClient {
     this.eventSource = es;
 
     const knownEvents = [
+      "intent_chat_turn",
+      "intent_chat_error",
       "proposal_pushed",
+      "llm_turn",
       "tool_call",
       "tool_blocked",
       "prefilter_passed",
@@ -68,7 +118,7 @@ export class ThermalApiClient {
         const parsed = JSON.parse(ev.data) as EventRecord;
         onEvent(parsed);
       } catch {
-        // Ignore non-JSON heartbeat comments.
+        // Ignore heartbeat comments.
       }
     };
 
@@ -87,12 +137,12 @@ export class ThermalApiClient {
     }
   }
 
-  private async post(path: string, body: Record<string, unknown>): Promise<ApiReply> {
+  private async post<T>(path: string, body: Record<string, unknown>): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    return (await res.json()) as ApiReply;
+    return (await res.json()) as T;
   }
 }

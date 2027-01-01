@@ -1,8 +1,10 @@
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -48,7 +50,9 @@ void git_exec(const std::filesystem::path& ws, const std::string& args) {
 
 int main() {
     const auto ws = std::filesystem::temp_directory_path() / "thermal_test_http_sse";
+    const auto cfg_dir = std::filesystem::temp_directory_path() / "thermal_test_http_cfg";
     remove_dir_force(ws);
+    remove_dir_force(cfg_dir);
     std::filesystem::create_directories(ws / "src");
     std::filesystem::create_directories(ws / "tests");
 
@@ -70,12 +74,50 @@ int main() {
     git_exec(ws, "add -A");
     git_exec(ws, "commit -m baseline");
 
+    // Local OpenAI-compatible stub server to verify real HTTP /api/config/test and /api/intent/chat!
+    httplib::Server llm_srv;
+    std::atomic<int> llm_calls{0};
+    llm_srv.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        ++llm_calls;
+        const auto body = nlohmann::json::parse(req.body);
+        std::string all;
+        for (const auto& m : body["messages"]) {
+            if (m.contains("content") && m["content"].is_string()) {
+                all += m["content"].get<std::string>() + "\n";
+            }
+        }
+        std::string reply_content = "OK";
+        if (all.find("Intent collaborator") != std::string::npos) {
+            reply_content =
+                "Here is the scoped proposal:\n\n"
+                "```markdown\n"
+                "# Proposal\n\n"
+                "## Objective\nFix add(a, b) so tests pass.\n\n"
+                "## Non-Goals\n- Do not touch `proposal.md`.\n"
+                "```";
+        }
+        nlohmann::json out{
+            {"id", "chatcmpl-local-stub"},
+            {"choices",
+             nlohmann::json::array({{
+                 {"index", 0},
+                 {"finish_reason", "stop"},
+                 {"message", {{"role", "assistant"}, {"content", reply_content}}},
+             }})},
+            {"usage", {{"prompt_tokens", 40}, {"completion_tokens", 20}}},
+        };
+        res.set_content(out.dump(), "application/json");
+    });
+    const int llm_port = llm_srv.bind_to_any_port("127.0.0.1");
+    assert(llm_port > 0);
+    std::thread llm_thread([&]() { llm_srv.listen_after_bind(); });
+
     RunConfig cfg{};
     cfg.workspace_root = ws;
     cfg.runs_dir = ws / "runs";
-    cfg.mock_mode = true;
+    cfg.mock_mode = false;
 
-    ThermalHttpServer srv(cfg);
+    ThermalHttpServer srv(cfg, {}, cfg_dir / "config.json");
     const int port = srv.start_async(0);
     assert(port > 0);
 
@@ -90,12 +132,70 @@ int main() {
     assert(hj["ok"] == true);
     assert(hj["bind"] == "127.0.0.1");
 
-    // 2. Push proposal with conflict_demo=true
+    // 2. POST /api/config + GET /api/config (secret must be masked, persisted to OS config path)
+    const std::string llm_base_url = "http://127.0.0.1:" + std::to_string(llm_port) + "/v1";
+    auto post_cfg = cli.Post(
+        "/api/config",
+        nlohmann::json{
+            {"base_url", llm_base_url},
+            {"api_key", "sk-workbench-secret-4321"},
+            {"l1_model", "local-l1"},
+            {"l2_model", "local-l2"},
+            {"mock_mode", false},
+        }.dump(),
+        "application/json");
+    assert(post_cfg && post_cfg->status == 200);
+    assert(post_cfg->body.find("sk-workbench-secret-4321") == std::string::npos);
+
+    auto get_cfg = cli.Get("/api/config");
+    assert(get_cfg && get_cfg->status == 200);
+    assert(get_cfg->body.find("sk-workbench-secret-4321") == std::string::npos);
+    auto cj = nlohmann::json::parse(get_cfg->body);
+    assert(cj["config"]["l2"]["has_api_key"] == true);
+    assert(cj["config"]["l2"]["api_key_masked"] == "sk-****4321");
+    assert(std::filesystem::exists(cfg_dir / "config.json"));
+
+    // 3. POST /api/config/test (live connectivity probe against local OpenAI-compat server)
+    auto test_cfg = cli.Post("/api/config/test", nlohmann::json{{"tier", "l2"}}.dump(), "application/json");
+    assert(test_cfg && test_cfg->status == 200);
+    auto tj = nlohmann::json::parse(test_cfg->body);
+    assert(tj["ok"] == true);
+    assert(tj["http_status"] == 200);
+    assert(tj["reply_preview"] == "OK");
+
+    // 4. POST /api/workspace validates directory + Git repo status
+    auto ws_res = cli.Post("/api/workspace", nlohmann::json{{"path", ws.generic_string()}}.dump(),
+                           "application/json");
+    assert(ws_res && ws_res->status == 200);
+    auto wj = nlohmann::json::parse(ws_res->body);
+    assert(wj["ok"] == true);
+    assert(wj["workspace"]["exists"] == true);
+    assert(wj["workspace"]["is_git_repo"] == true);
+    assert(wj["workspace"]["is_clean"] == true);
+
+    auto bad_ws = cli.Post("/api/workspace", nlohmann::json{{"path", "Z:/nonexistent_thermal_dir_xyz"}}.dump(),
+                           "application/json");
+    assert(bad_ws && bad_ws->status == 400);
+
+    // 5. POST /api/intent/chat uses real configured OpenAI client & extracts proposal.md
+    auto chat_res = cli.Post(
+        "/api/intent/chat",
+        nlohmann::json{{"message", "Help me fix add() in calc.py"}, {"generate_proposal", true}}.dump(),
+        "application/json");
+    assert(chat_res && chat_res->status == 200);
+    auto chj = nlohmann::json::parse(chat_res->body);
+    assert(chj["ok"] == true);
+    assert(chj["proposal_updated"] == true);
+    assert(chj["state"]["proposal_md"].get<std::string>().find("# Proposal") != std::string::npos);
+    assert(llm_calls.load() >= 2);
+
+    // 6. Push proposal (conflict_demo + mock_mode override) -> Approve -> Escalate to L2 -> SSE -> Rollback
     auto push_res = cli.Post(
         "/api/proposal",
         nlohmann::json{
-            {"content", "# Proposal\nFix add(a, b) so tests pass.\n## Non-Goals\n- Do not touch `proposal.md`.\n"},
+            {"content", chj["state"]["proposal_md"]},
             {"conflict_demo", true},
+            {"mock_mode", true},
         }.dump(),
         "application/json");
     assert(push_res && push_res->status == 200);
@@ -103,21 +203,18 @@ int main() {
     assert(pj["ok"] == true);
     assert(pj["state"]["phase"] == "IntentAudit");
 
-    // 3. Approve plan -> L1 hits conflict & escalates cleanly
     auto approve_res = cli.Post("/api/plan/approve", "{}", "application/json");
     assert(approve_res && approve_res->status == 200);
     auto aj = nlohmann::json::parse(approve_res->body);
     assert(aj["state"]["phase"] == "Escalated");
     assert(aj["state"].contains("escalation"));
 
-    // 4. Escalate to L2 -> updates plan, re-verifies, fixes, passes acceptance command (Completed)
     auto l2_res = cli.Post("/api/escalate/l2", "{}", "application/json");
     assert(l2_res && l2_res->status == 200);
     auto lj = nlohmann::json::parse(l2_res->body);
     assert(lj["state"]["phase"] == "Completed");
     assert(lj["state"]["telemetry"]["exit_code"] == 0);
 
-    // 5. SSE stream tails real JSONL events and exits cleanly
     std::string sse_body;
     auto sse_res = cli.Get("/api/events?once=1", [&](const char* data, std::size_t len) {
         sse_body.append(data, len);
@@ -129,14 +226,16 @@ int main() {
     assert(sse_body.find("event: escalated") != std::string::npos);
     assert(sse_body.find("event: run_finished") != std::string::npos);
 
-    // 6. Rollback restores clean git baseline
     auto rb_res = cli.Post("/api/rollback", "{}", "application/json");
     assert(rb_res && rb_res->status == 200);
     auto rbj = nlohmann::json::parse(rb_res->body);
     assert(rbj["ok"] == true);
 
     srv.stop();
+    llm_srv.stop();
+    llm_thread.join();
     remove_dir_force(ws);
+    remove_dir_force(cfg_dir);
     std::cout << "test_http_sse_bridge PASSED\n";
     return 0;
 }

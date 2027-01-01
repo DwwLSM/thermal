@@ -22,6 +22,7 @@ struct EndpointCompat final {
 struct EndpointConfig final {
     std::string base_url = "https://api.openai.com/v1";
     std::string api_key_env = "OPENAI_API_KEY";
+    std::string api_key{};  // Optional direct key from OS user config (never stored inside target repos)
     std::string model = "gpt-4o-mini";
     int timeout_ms = 60000;
     EndpointCompat compat{};
