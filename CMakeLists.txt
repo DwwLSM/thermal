@@ -1,0 +1,120 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(thermal VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Optional ccache launcher
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM)
+    message(STATUS "Thermal: using ccache at ${CCACHE_PROGRAM}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+endif()
+
+# OpenSSL (mandatory from M0 for HTTPS via cpp-httplib)
+if(MINGW AND NOT DEFINED OPENSSL_ROOT_DIR AND EXISTS "C:/msys64/ucrt64/include/openssl/ssl.h")
+    set(OPENSSL_ROOT_DIR "C:/msys64/ucrt64")
+endif()
+find_package(OpenSSL REQUIRED)
+
+# nlohmann/json (prefer installed package, then vendored single-header, else FetchContent)
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann/json.hpp")
+        add_library(thermal_nlohmann_json INTERFACE)
+        target_include_directories(thermal_nlohmann_json SYSTEM INTERFACE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+        )
+        add_library(nlohmann_json::nlohmann_json ALIAS thermal_nlohmann_json)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            nlohmann_json
+            URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+        )
+        FetchContent_MakeAvailable(nlohmann_json)
+    endif()
+endif()
+
+# cpp-httplib (prefer vendored single-header in third_party/httplib, else find_package)
+add_library(thermal_httplib INTERFACE)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib/httplib.h")
+    target_include_directories(thermal_httplib SYSTEM INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib"
+    )
+else()
+    find_package(httplib REQUIRED)
+    target_link_libraries(thermal_httplib INTERFACE httplib::httplib)
+endif()
+target_compile_definitions(thermal_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+target_link_libraries(thermal_httplib INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+if(WIN32)
+    target_compile_definitions(thermal_httplib INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _WIN32_WINNT=0x0A00
+    )
+    target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32)
+endif()
+
+# Shared strict compiler options interface
+add_library(thermal_warnings INTERFACE)
+if(MSVC)
+    target_compile_options(thermal_warnings INTERFACE
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /W4
+    )
+    target_compile_definitions(thermal_warnings INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+else()
+    target_compile_options(thermal_warnings INTERFACE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+endif()
+
+# Core library
+add_library(thermal_core STATIC
+    core/src/config.cpp
+    core/src/sandbox.cpp
+)
+
+target_include_directories(thermal_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+
+target_link_libraries(thermal_core
+    PUBLIC
+        nlohmann_json::nlohmann_json
+        thermal_httplib
+    PRIVATE
+        thermal_warnings
+)
+
+# CLI executable
+add_executable(thermal
+    core/src/main.cpp
+)
+
+target_link_libraries(thermal
+    PRIVATE
+        thermal_core
+        thermal_warnings
+)
+
+# Tests
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_type_state tests/test_type_state.cpp)
+    target_link_libraries(test_type_state PRIVATE thermal_core thermal_warnings)
+    add_test(NAME type_state_compile_and_runtime COMMAND test_type_state)
+endif()

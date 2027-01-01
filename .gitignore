@@ -1,0 +1,33 @@
+# Build artifacts
+build/
+build-*/
+out/
+cmake-build-*/
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+
+# Runtime logs & local secrets
+runs/
+*.jsonl
+.env
+.env.local
+thermal.local.json
+
+# Node / Shell
+shell/node_modules/
+shell/dist/
+shell/.vite/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
