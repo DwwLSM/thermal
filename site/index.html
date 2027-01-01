@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Thermal — Deterministic C++23 Coding Harness &amp; Local Web Shell</title>
+    <meta
+      name="description"
+      content="Thermal (UpwardOps) is a deterministic C++23 coding-agent harness paired with a minimalist local Web Shell. Compile-time tier safety, bidirectional plan verification, read-before-edit gates, and Git rollback."
+    />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="container nav-inner">
+        <a class="brand" href="#">
+          <img class="brand-mark" src="./favicon.svg" alt="" width="24" height="24" />
+          <span>Thermal</span>
+          <span class="brand-org">UpwardOps</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#download">Download</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#quickstart">Quickstart</a>
+          <a
+            class="nav-gh"
+            href="https://github.com/DwwLSM/thermal"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>UpwardOps · Local Coding Harness</span>
+            <span id="release-version" class="version-pill">v0.1.1</span>
+          </div>
+
+          <h1>Deterministic C++23 harness.<br />Minimalist local Web Shell.</h1>
+          <p class="hero-sub">
+            Thermal separates deterministic execution control in a single-stack C++23 core from a
+            quiet, local browser workbench—enforcing compile-time tier invariants, bidirectional
+            <code>plan.md</code> verification, read-before-edit gates, and clean Git rollback.
+          </p>
+
+          <div class="hero-actions">
+            <a
+              id="hero-download"
+              class="btn btn-primary"
+              href="https://github.com/DwwLSM/thermal/releases"
+            >
+              <span data-cta-label>Download Latest Release</span>
+            </a>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/DwwLSM/thermal"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Explore Source on GitHub
+            </a>
+          </div>
+
+          <div class="pipeline" aria-label="Compile-time phase type-state machine">
+            <div class="pipeline-label">
+              <span>Compile-Time Phase Type-State Machine</span>
+              <span>C++23 · Zero Runtime Drift</span>
+            </div>
+            <div class="pipeline-steps">
+              <span class="stage">Idle</span>
+              <span class="arrow">→</span>
+              <span class="stage">Planning</span>
+              <span class="arrow">→</span>
+              <span class="stage stage-accent">PreFilterCheck</span>
+              <span class="arrow">→</span>
+              <span class="stage stage-accent">IntentAudit</span>
+              <span class="arrow">→</span>
+              <span class="stage">Executing&lt;L1|L2&gt;</span>
+              <span class="arrow">→</span>
+              <span class="stage">Verifying</span>
+              <span class="arrow">→</span>
+              <span class="stage stage-ok">Completed</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="download">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <div class="section-kicker">Direct Binaries</div>
+              <h2 class="section-title">Download Thermal</h2>
+            </div>
+            <div class="section-meta">
+              Self-contained archives with stripped <code>thermal</code> binary and built
+              <code>shell/dist/</code>.
+            </div>
+          </div>
+
+          <div class="download-grid">
+            <article class="dl-card" data-platform="windows-x64">
+              <div>
+                <div class="dl-top">
+                  <div class="dl-platform">Windows x64</div>
+                  <span class="dl-badge">.zip</span>
+                </div>
+                <p class="dl-desc">
+                  Double-click <code>thermal.exe</code> with bundled OpenSSL &amp; runtime DLLs—zero
+                  MSYS2 or manual PATH setup.
+                </p>
+              </div>
+              <div class="dl-file" data-file>thermal-v0.1.1-windows-x64.zip</div>
+              <div class="dl-footer">
+                <span class="dl-size" data-size>Fetching…</span>
+                <a
+                  class="btn btn-primary dl-btn"
+                  data-download-link
+                  href="https://github.com/DwwLSM/thermal/releases"
+                >
+                  Download
+                </a>
+              </div>
+            </article>
+
+            <article class="dl-card" data-platform="macos-arm64">
+              <div>
+                <div class="dl-top">
+                  <div class="dl-platform">macOS (Apple Silicon)</div>
+                  <span class="dl-badge">.tar.gz</span>
+                </div>
+                <p class="dl-desc">
+                  Native arm64 binary with statically linked OpenSSL 3 and macOS Keychain root
+                  certificates.
+                </p>
+              </div>
+              <div class="dl-file" data-file>thermal-v0.1.1-macos-arm64.tar.gz</div>
+              <div class="dl-footer">
+                <span class="dl-size" data-size>Fetching…</span>
+                <a
+                  class="btn btn-secondary dl-btn"
+                  data-download-link
+                  href="https://github.com/DwwLSM/thermal/releases"
+                >
+                  Download
+                </a>
+              </div>
+            </article>
+
+            <article class="dl-card" data-platform="linux-x64">
+              <div>
+                <div class="dl-top">
+                  <div class="dl-platform">Linux x64</div>
+                  <span class="dl-badge">.tar.gz</span>
+                </div>
+                <p class="dl-desc">
+                  Stripped x86_64 binary built against OpenSSL 3 with embedded local HTTP + SSE
+                  workbench assets.
+                </p>
+              </div>
+              <div class="dl-file" data-file>thermal-v0.1.1-linux-x64.tar.gz</div>
+              <div class="dl-footer">
+                <span class="dl-size" data-size>Fetching…</span>
+                <a
+                  class="btn btn-secondary dl-btn"
+                  data-download-link
+                  href="https://github.com/DwwLSM/thermal/releases"
+                >
+                  Download
+                </a>
+              </div>
+            </article>
+          </div>
+
+          <div class="release-bar">
+            <span id="release-status">Checking latest GitHub Release…</span>
+            <div class="release-links">
+              <a
+                id="sha256-link"
+                href="https://github.com/DwwLSM/thermal/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                SHA256SUMS.txt
+              </a>
+              <a
+                id="release-notes-link"
+                href="https://github.com/DwwLSM/thermal/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                All Releases →
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <div class="section-kicker">Core Architecture</div>
+              <h2 class="section-title">Built to stop drift before a single line is patched</h2>
+            </div>
+          </div>
+
+          <div class="arch-grid">
+            <article class="arch-card wide">
+              <span class="arch-tag">Precedence Contract</span>
+              <h3>Three-Layer Precedence &amp; Circuit Breaker</h3>
+              <p>
+                Intent always governs execution. If observed repo state or command output conflicts
+                with the plan, Thermal halts edits immediately, records the conflict, and requires a
+                re-verified plan before resuming.
+              </p>
+              <div class="precedence-line">
+                proposal.md (Intent) &gt; Observed Facts &gt; plan.md (Hypothesis)
+              </div>
+            </article>
+
+            <article class="arch-card wide">
+              <span class="arch-tag">Compile-Time Safety</span>
+              <h3>L1 / L2 Tier &amp; Phase Invariants</h3>
+              <p>
+                C++20 <code>concepts</code> and linear move-only <code>PhaseToken&lt;Phase&gt;</code>
+                types enforce authority at compile time: <code>TierL1</code> dispatch tables
+                physically omit <code>update_plan</code> and allowlist expansion, and
+                <code>edit_file</code> is uncallable outside <code>Executing&lt;Tier&gt;</code>.
+              </p>
+            </article>
+
+            <article class="arch-card">
+              <span class="arch-tag">Verification Gate</span>
+              <h3>Bidirectional <code>plan.md</code> Audit</h3>
+              <p>
+                Stage 1 runs a zero-cost C++ pre-filter (required sections, disk existence, and
+                <code>\b&lt;symbol&gt;\b</code> checks). Stage 2 audits semantic alignment against
+                <code>proposal.md</code> under a strict <code>max_plan_rejections</code> cap.
+              </p>
+            </article>
+
+            <article class="arch-card">
+              <span class="arch-tag">Hard Runtime Gates</span>
+              <h3>Read-Before-Edit &amp; Git Rollback</h3>
+              <p>
+                Every write is checked against a SHA-256 observation map, diff-path allowlist, and
+                workspace bounds. Clean Git snapshots enable one-click rollback and preserve diff
+                artifacts on circuit-breaker halts.
+              </p>
+            </article>
+
+            <article class="arch-card">
+              <span class="arch-tag">Decoupled Stack</span>
+              <h3>Single-Stack C++23 + HTTP/SSE Shell</h3>
+              <p>
+                Only <code>nlohmann/json</code>, <code>cpp-httplib</code>, and OpenSSL—no Boost, no
+                WebSocket server, no AST bloat. The Web Shell tails append-only JSONL logs over
+                <code>127.0.0.1</code> SSE with single-pane, split, and drawer views.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="quickstart">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <div class="section-kicker">Quickstart</div>
+              <h2 class="section-title">From download to verified run in three steps</h2>
+            </div>
+          </div>
+
+          <div class="steps-grid">
+            <article class="step-card">
+              <span class="step-num">1</span>
+              <h3>Download &amp; launch</h3>
+              <p>
+                Extract your platform archive and double-click <code>thermal.exe</code> (or run
+                <code>./thermal</code>). It binds <code>127.0.0.1:7788..7798</code> and opens the
+                local workbench automatically.
+              </p>
+              <div class="step-code">./thermal  # or ./thermal --no-open</div>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num">2</span>
+              <h3>Configure API &amp; workspace in UI</h3>
+              <p>
+                Open Settings (<code>,</code> or <code>Cmd/Ctrl+K</code>) to set your
+                OpenAI-compatible Base URL, API Key (stored in OS config, never in your repo),
+                L1/L2 models, test connectivity, and select a Git repository.
+              </p>
+              <div class="step-code">Settings → Test Connection → Browse…</div>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num">3</span>
+              <h3>Chat to <code>proposal.md</code> &amp; run</h3>
+              <p>
+                Scope the task in Intent chat, refine <code>proposal.md</code>, and click
+                <strong>Push Proposal</strong>. Approve the verified <code>plan.md</code> to run
+                under L1/L2 gates with live SSE traces and exit-code proof.
+              </p>
+              <div class="step-code">Push Proposal → Approve Plan → Exit 0</div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>Thermal · UpwardOps · Deterministic C++23 Agent Harness</span>
+        <div class="footer-links">
+          <a href="https://github.com/DwwLSM/thermal" target="_blank" rel="noopener noreferrer">
+            Repository
+          </a>
+          <a
+            href="https://github.com/DwwLSM/thermal/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Releases
+          </a>
+          <a
+            href="https://github.com/DwwLSM/thermal/blob/main/README.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            README
+          </a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

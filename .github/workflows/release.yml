@@ -1,0 +1,295 @@
+name: Release (3-Platform)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish or backfill (e.g. v0.1.1 or v0.1.2)'
+        required: true
+        default: 'v0.1.1'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-latest
+            archive_ext: zip
+          - target: linux-x64
+            os: ubuntu-latest
+            archive_ext: tar.gz
+          - target: macos-arm64
+            os: macos-latest
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python (for CTest fixtures)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: shell/pnpm-lock.yaml
+
+      - name: Build Web Shell (thermal-shell)
+        working-directory: shell
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      # ---- Windows x64 (MSYS2 UCRT64 + OpenSSL 3) ----
+      - name: Setup MSYS2 UCRT64 toolchain (Windows)
+        if: matrix.target == 'windows-x64'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Configure, Build & Test (Windows x64)
+        if: matrix.target == 'windows-x64'
+        shell: msys2 {0}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Package & Clean-PATH Verify (Windows x64)
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $msysBin = 'C:\msys64\ucrt64\bin'
+          $stage = Join-Path $PWD 'stage'
+          $dist = Join-Path $PWD 'dist'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Path $stage, $dist | Out-Null
+
+          Copy-Item 'build\thermal.exe' (Join-Path $stage 'thermal.exe')
+          & (Join-Path $msysBin 'strip.exe') --strip-unneeded (Join-Path $stage 'thermal.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'strip.exe failed' }
+
+          # Recursively collect all non-system runtime DLLs from MSYS2 UCRT64
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $queue.Enqueue((Join-Path $stage 'thermal.exe'))
+          while ($queue.Count -gt 0) {
+            $cur = $queue.Dequeue()
+            $out = & (Join-Path $msysBin 'objdump.exe') -p $cur
+            if ($LASTEXITCODE -ne 0) { throw "objdump failed on $cur" }
+            foreach ($line in $out) {
+              if ($line -match 'DLL Name:\s+(\S+\.dll)') {
+                $dll = $Matches[1]
+                $srcDll = Join-Path $msysBin $dll
+                if ((Test-Path $srcDll) -and $visited.Add($dll)) {
+                  $dstDll = Join-Path $stage $dll
+                  Copy-Item $srcDll $dstDll
+                  $queue.Enqueue($dstDll)
+                }
+              }
+            }
+          }
+
+          New-Item -ItemType Directory -Path (Join-Path $stage 'shell') | Out-Null
+          Copy-Item -Recurse 'shell\dist' (Join-Path $stage 'shell\dist')
+          Copy-Item 'thermal.example.json' (Join-Path $stage 'thermal.example.json')
+          Copy-Item 'README.md' (Join-Path $stage 'README.md')
+
+          Write-Host 'Staged Windows x64 files:'
+          Get-ChildItem -Recurse $stage | Select-Object FullName, Length | Format-Table -AutoSize
+
+          $zipPath = Join-Path $dist "thermal-$tag-windows-x64.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          # Verify extracted archive under a stripped PATH (no MSYS2)
+          $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("thermal-verify-" + [guid]::NewGuid().ToString('N'))
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
+          $origPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            Push-Location $verifyDir
+            .\thermal.exe --help
+            if ($LASTEXITCODE -ne 0) { throw "thermal.exe --help failed: $LASTEXITCODE" }
+            .\thermal.exe --probe-ssl
+            if ($LASTEXITCODE -ne 0) { throw "thermal.exe --probe-ssl failed: $LASTEXITCODE" }
+            Pop-Location
+          } finally {
+            $env:PATH = $origPath
+            Remove-Item -Recurse -Force $verifyDir -ErrorAction SilentlyContinue
+          }
+
+      # ---- Linux x64 (Ubuntu + GCC + OpenSSL 3) ----
+      - name: Install build dependencies (Linux x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libssl-dev
+
+      - name: Configure, Build & Test (Linux x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Package & Verify (Linux x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          rm -rf stage dist
+          mkdir -p stage/shell dist
+          cp build/thermal stage/thermal
+          strip --strip-unneeded stage/thermal
+          chmod +x stage/thermal
+          cp -r shell/dist stage/shell/dist
+          cp thermal.example.json stage/thermal.example.json
+          cp README.md stage/README.md
+
+          ldd stage/thermal || true
+          archive="dist/thermal-${RELEASE_TAG}-linux-x64.tar.gz"
+          tar -czf "$archive" -C stage .
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          tar -xzf "$archive" -C "$verify_dir"
+          (
+            cd "$verify_dir"
+            ./thermal --help
+            ./thermal --probe-ssl
+          )
+
+      # ---- macOS arm64 (Apple Silicon + Homebrew OpenSSL 3 static) ----
+      - name: Install build dependencies (macOS arm64)
+        if: matrix.target == 'macos-arm64'
+        run: |
+          brew install ninja openssl@3
+
+      - name: Configure, Build & Test (macOS arm64)
+        if: matrix.target == 'macos-arm64'
+        run: |
+          set -euo pipefail
+          OPENSSL_ROOT="$(brew --prefix openssl@3)"
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT" \
+            -DOPENSSL_USE_STATIC_LIBS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Package & Verify (macOS arm64)
+        if: matrix.target == 'macos-arm64'
+        run: |
+          set -euo pipefail
+          rm -rf stage dist
+          mkdir -p stage/shell dist
+          cp build/thermal stage/thermal
+          strip -x stage/thermal
+          chmod +x stage/thermal
+          cp -r shell/dist stage/shell/dist
+          cp thermal.example.json stage/thermal.example.json
+          cp README.md stage/README.md
+
+          otool -L stage/thermal
+          archive="dist/thermal-${RELEASE_TAG}-macos-arm64.tar.gz"
+          tar -czf "$archive" -C stage .
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          tar -xzf "$archive" -C "$verify_dir"
+          (
+            cd "$verify_dir"
+            ./thermal --help
+            ./thermal --probe-ssl
+          )
+
+      - name: Upload platform archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thermal-${{ matrix.target }}
+          path: dist/thermal-${{ env.RELEASE_TAG }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          LC_ALL=C sha256sum thermal-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" =~ ^v0\. ]] || [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+            gh release upload "$TAG" release-assets/* --clobber
+            if [[ -n "$PRERELEASE_FLAG" ]]; then
+              gh release edit "$TAG" --prerelease
+            fi
+          else
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" release-assets/* \
+              --title "Thermal $TAG" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi

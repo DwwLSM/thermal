@@ -58,6 +58,9 @@ if(WIN32)
         _WIN32_WINNT=0x0A00
     )
     target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32 shell32 ole32 uuid)
+elseif(APPLE)
+    target_compile_definitions(thermal_httplib INTERFACE CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN)
+    target_link_libraries(thermal_httplib INTERFACE "-framework CoreFoundation" "-framework Security")
 endif()
 
 # Shared strict compiler options interface
@@ -73,6 +76,7 @@ if(MSVC)
     target_compile_definitions(thermal_warnings INTERFACE
         NOMINMAX
         WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
     )
 else()
     target_compile_options(thermal_warnings INTERFACE
@@ -125,48 +129,56 @@ target_link_libraries(thermal
 # Tests
 include(CTest)
 if(BUILD_TESTING)
+    # Keep assert() active in test binaries even during Release CI builds.
+    add_library(thermal_test_opts INTERFACE)
+    if(MSVC)
+        target_compile_options(thermal_test_opts INTERFACE /UNDEBUG)
+    else()
+        target_compile_options(thermal_test_opts INTERFACE -UNDEBUG)
+    endif()
+
     add_executable(test_type_state tests/test_type_state.cpp)
-    target_link_libraries(test_type_state PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_type_state PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME type_state_compile_and_runtime COMMAND test_type_state)
 
     add_executable(test_openai_compat tests/test_openai_compat.cpp)
-    target_link_libraries(test_openai_compat PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_openai_compat PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME openai_compat COMMAND test_openai_compat)
 
     add_executable(test_jsonl_log tests/test_jsonl_log.cpp)
-    target_link_libraries(test_jsonl_log PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_jsonl_log PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME jsonl_log COMMAND test_jsonl_log)
 
     add_executable(test_tool_gates tests/test_tool_gates.cpp)
-    target_link_libraries(test_tool_gates PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_tool_gates PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME tool_gates COMMAND test_tool_gates)
 
     add_executable(test_prefilter tests/test_prefilter.cpp)
-    target_link_libraries(test_prefilter PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_prefilter PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME prefilter COMMAND test_prefilter)
 
     add_executable(test_circuit_breaker tests/test_circuit_breaker.cpp)
-    target_link_libraries(test_circuit_breaker PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_circuit_breaker PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME circuit_breaker COMMAND test_circuit_breaker)
 
     add_executable(test_git_rollback tests/test_git_rollback.cpp)
-    target_link_libraries(test_git_rollback PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_git_rollback PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME git_rollback COMMAND test_git_rollback)
 
     add_executable(test_headless_e2e tests/test_headless_e2e.cpp)
-    target_link_libraries(test_headless_e2e PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_headless_e2e PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME headless_e2e COMMAND test_headless_e2e)
 
     add_executable(test_http_sse_bridge tests/test_http_sse_bridge.cpp)
-    target_link_libraries(test_http_sse_bridge PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_http_sse_bridge PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME http_sse_bridge COMMAND test_http_sse_bridge)
 
     add_executable(test_bench tests/test_bench.cpp)
     target_compile_definitions(test_bench PRIVATE THERMAL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(test_bench PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_bench PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME bench_smoke COMMAND test_bench)
 
     add_executable(test_user_settings tests/test_user_settings.cpp)
-    target_link_libraries(test_user_settings PRIVATE thermal_core thermal_warnings)
+    target_link_libraries(test_user_settings PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME user_settings COMMAND test_user_settings)
 endif()

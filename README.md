@@ -1,5 +1,7 @@
 # Thermal (`v0.1.1`)
 
+**Website & 3-Platform Downloads:** https://dwwlsm.github.io/thermal/ · **Releases:** https://github.com/DwwLSM/thermal/releases
+
 **Thermal** (under **UpwardOps**) is a deterministic C++23 coding-agent harness paired with a minimalist TypeScript local Web Workbench (`thermal-shell`). Double-clicking `thermal.exe` launches the local workbench (`127.0.0.1:7788..7798`) and opens the UI automatically—with in-UI OpenAI-compatible settings, connection testing, native workspace folder picking, conversational Intent scoping, compile-time tier/phase invariants, bidirectional `plan.md` verification, Git rollback, and append-only JSONL observability.
 
 ## Architecture
