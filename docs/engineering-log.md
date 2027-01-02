@@ -98,3 +98,26 @@ Append-only record of verified implementation facts, platform/security quirks, e
   3. Executed `Thermal /try/`'s real Proposal → Plan → VerifyPlan → ApprovePlan (**Executing**) loop powered live by `Thermal-Q4`: **`3` turns** (`read_file` × 4 → `write_file` × 4 → `php -l` acceptance `exit_code: 0`), `7,755` input / `1,264` output tokens, **`0` rejections**, **`0` escalations**, `phase: "Completed"`, creating `index.php`, `about.php`, `style.css`, and `app.js`.
   4. Verified visible Inspector → Preview overlay (`previewVisible: true`), `php_lint` (`No syntax errors detected` on both PHP files), `GET /index.php` (`status: 200`, `0` PHP/JS errors), form `POST` (`"Ship Thermal-Q4 on RTX 4060"`) → PRG redirect `/index.php?added=1` + JS `fetch('/index.php?api=1')` (`"Count: 1"`), `db_inspect` + `db_query` (`sqlRowCount: 1`), multi-route click `/about.php` (`"About Tasks"`) → `/index.php` persistence (`0` PHP/JS/page errors), strict Secret Vault isolation (`idbIsolation: "BLOCKED:SecurityError"`, `canaryLeaked: false`), and valid PKZIP workspace export (`6,774 B`, `zipMagic: true`, all 4 files present, `zipHasCanary: false`).
 
+---
+
+## Intent-and-Guarantee Closed Loop (`dev` -> `main`, 2027-01-02)
+
+### 1. Architecture Implemented (Desktop `thermal-core` + Online `/try/`)
+- **Proactive Intent Collaborator (`core/include/thermal/prompts.hpp`, `core/src/http_server.cpp`, `shell/src/trial/browser_backend.ts`):**
+  - Proposal-phase prompt now explicitly checks for open product/data/UI/security/acceptance choices and asks 2–4 concise numbered clarifying questions with concrete defaults before emitting `proposal.md` (`## Objective`, `## Invariants`, `## Non-Goals`, `## Acceptance`), and supports co-authoring parameterized `template` blocks directly from chat.
+- **Intent & Guarantee Template Factory (`core/include/thermal/intent_template.hpp`, `core/src/intent_template.cpp`, `shell/src/trial/template_store.ts`, `shell/src/components/templates.ts`):**
+  - Persists reusable parameterized `{{param}}` templates under `.thermal/templates/<slug>.md` (desktop, write-protected from executing agents via anti-self-escalation path guards) and IndexedDB `thermal_templates_v1` (`/try/`), exposed via `/api/templates*`, Sidebar/Topbar **Templates**, `/templates`, `Ctrl+K`, and one-click **Save as Template**.
+- **Automatic Post-Execution Intent Verification & Delivery Report (`core/include/thermal/intent_audit.hpp`, `core/src/intent_audit.cpp`, `core/src/harness.cpp`, `core/src/http_server.cpp`, `shell/src/trial/gates.ts`, `shell/src/trial/browser_backend.ts`, `shell/src/components/stage.ts`, `shell/src/components/inspector.ts`):**
+  - After `Verifying` exits with code `0` and before transitioning to `Completed`, automatically bundles changed files, diff summary, verification command outputs, and preview/lint diagnostics (when `.php` files exist) back to the Intent/Proposal side, emits a `delivery_report` event on the `intent` stream (with deterministic Non-Goal hard checks enforced even when LLM semantic auditing runs), and renders per-guarantee `PASS / WARN / FAIL` Delivery Reports in Intent, Execution, and Inspector Docs (`Report`).
+
+### 2. Edge Case Caught & Fixed During CTest
+- **Harness-artifact false positive in git-status Delivery Audit (`core/src/http_server.cpp`):** `test_intent_closed_loop` caught that `git status --porcelain` listed untracked `.thermal/` (templates written by the Intent side), `runs/`, and `proposal.md` (written by `instantiate_template` before execution), which triggered a false protected-path `FAIL` during post-execution audit. Filtered `.thermal/`, `runs/`, and `plan.md`, and only flag `proposal.md` if on-disk `proposal.md` actually mutated relative to the pre-execution approved proposal.
+
+### 3. Verified Results
+- **C++23 CTest (`g++ 13.1.0` UCRT64, `0` warnings):** `14/14` passed (`14.10 s`), including new `intent_closed_loop` (`1.52 s`).
+- **Frontend Builds & Desktop Isolation:**
+  - `npm --prefix shell run typecheck`: `0` errors.
+  - Desktop `npm --prefix shell run build` (`shell/dist/`): `191 ms`, `15` modules, `index.js` = `136.61 kB` (`32.71 kB` gzip), `DESKTOP_WASM_COUNT=0`, `DESKTOP_LEAK_COUNT=0`.
+  - Trial `npm --prefix shell run build:trial` (`site/try/`): `3.86 s`, `thermal-q4-st.wasm` = `518.74 kB` (`122.75 kB` gzip).
+- **Live `/try/` Closed-Loop E2E (`verify_stage2_try.mjs`, `0` console/page errors):** Verified proactive clarifying questions (`askedClarifying: true`) -> aligned `proposal.md` (`generatedProposal: true`), chat + UI modal Template authoring & IndexedDB persistence (`savedViaChat: "custom-guarantee-track"`, `modalVisible: true`, `instOk: true`), and automatic Post-Execution Intent Verification + Delivery Report (`finalPhase: "Completed"`, `deliveryVerdict: "PASS"`, `4` checks, `reportCardRendered: true`, `delivery_report` / `template_saved` / `template_instantiated` events recorded).
+

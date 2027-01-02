@@ -5,6 +5,7 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  IntentTemplateParam,
   LocalEngineStatus,
   PhpPreviewStatus,
   SandboxInfoReply,
@@ -12,6 +13,8 @@ import type {
   SessionLoadReply,
   SessionsReply,
   SessionState,
+  TemplateInstantiateReply,
+  TemplatesReply,
   WebGpuStatus,
   WorkspaceFileReply,
   WorkspaceGitReply,
@@ -200,6 +203,29 @@ export class WebWorkbenchBackend implements ThermalBackend {
   }
   saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply> {
     return this.active().saveDoc(doc, content);
+  }
+  listTemplates(): Promise<TemplatesReply> {
+    return this.active().listTemplates();
+  }
+  saveTemplate(payload: {
+    slug?: string;
+    title?: string;
+    description?: string;
+    track?: string;
+    params?: IntentTemplateParam[];
+    body?: string;
+    markdown?: string;
+  }): Promise<TemplatesReply> {
+    return this.active().saveTemplate(payload);
+  }
+  deleteTemplate(slug: string): Promise<TemplatesReply> {
+    return this.active().deleteTemplate(slug);
+  }
+  instantiateTemplate(
+    slug: string,
+    values: Record<string, string>
+  ): Promise<TemplateInstantiateReply> {
+    return this.active().instantiateTemplate(slug, values);
   }
   listSessions(): Promise<SessionsReply> {
     return this.active().listSessions();

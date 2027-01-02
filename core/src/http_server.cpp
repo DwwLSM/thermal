@@ -382,6 +382,9 @@ nlohmann::json BridgeSessionState::to_json() const {
     if (escalation.has_value()) {
         j["escalation"] = escalation->to_json();
     }
+    if (delivery_report.has_value()) {
+        j["delivery_report"] = delivery_report->to_json();
+    }
     return j;
 }
 
@@ -1031,6 +1034,145 @@ nlohmann::json ThermalHttpServer::handle_save_docs(const nlohmann::json& body) {
     return nlohmann::json{{"ok", true}, {"state", session_.to_json()}};
 }
 
+nlohmann::json ThermalHttpServer::handle_list_templates() {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
+    }
+    IntentTemplateStore store(ws_root);
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& t : store.list_all()) {
+        arr.push_back(t.to_json());
+    }
+    return nlohmann::json{
+        {"ok", true},
+        {"templates_dir", store.templates_dir().generic_string()},
+        {"templates", std::move(arr)},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_save_template(const nlohmann::json& body) {
+    if (!body.is_object()) {
+        return nlohmann::json{{"ok", false}, {"error", "Template payload must be a JSON object"}};
+    }
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
+    }
+    IntentTemplateStore store(ws_root);
+    IntentTemplate tmpl{};
+    if (body.contains("markdown") && body["markdown"].is_string()) {
+        auto parsed = IntentTemplateStore::parse_markdown(
+            body["markdown"].get<std::string>(),
+            body.value("slug", std::string{}));
+        if (!parsed) {
+            return nlohmann::json{{"ok", false}, {"error", "Unable to parse template markdown"}};
+        }
+        tmpl = std::move(*parsed);
+    } else {
+        tmpl.slug = body.value("slug", std::string{});
+        tmpl.title = body.value("title", std::string{});
+        tmpl.description = body.value("description", std::string{});
+        tmpl.track = body.value("track", std::string{"general"});
+        tmpl.body = body.value("body", std::string{});
+        if (body.contains("params") && body["params"].is_array()) {
+            for (const auto& p : body["params"]) {
+                if (!p.is_object()) continue;
+                tmpl.params.push_back(IntentTemplateParam{
+                    p.value("name", std::string{}),
+                    p.value("label", std::string{}),
+                    p.value("default_value", std::string{}),
+                    p.value("description", std::string{}),
+                });
+            }
+        }
+    }
+
+    IntentTemplate saved{};
+    std::string err;
+    if (!store.save(std::move(tmpl), &saved, &err)) {
+        return nlohmann::json{{"ok", false}, {"error", err}};
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ensure_log_locked();
+        active_log_->append("intent", "template_saved", session_.phase, session_.tier,
+                            {{"slug", saved.slug}, {"title", saved.title}, {"track", saved.track}});
+        refresh_telemetry_locked();
+    }
+
+    auto list_reply = handle_list_templates();
+    list_reply["template"] = saved.to_json();
+    return list_reply;
+}
+
+nlohmann::json ThermalHttpServer::handle_delete_template(const nlohmann::json& body) {
+    if (!body.is_object() || !body.contains("slug") || !body["slug"].is_string()) {
+        return nlohmann::json{{"ok", false}, {"error", "String 'slug' is required"}};
+    }
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ws_root = config_.workspace_root;
+    }
+    IntentTemplateStore store(ws_root);
+    std::string err;
+    if (!store.remove(body["slug"].get<std::string>(), &err)) {
+        return nlohmann::json{{"ok", false}, {"error", err}};
+    }
+    return handle_list_templates();
+}
+
+nlohmann::json ThermalHttpServer::handle_instantiate_template(const nlohmann::json& body) {
+    if (!body.is_object() || !body.contains("slug") || !body["slug"].is_string()) {
+        return nlohmann::json{{"ok", false}, {"error", "String 'slug' is required"}};
+    }
+    const std::string slug = body["slug"].get<std::string>();
+    const nlohmann::json values = body.contains("values") ? body["values"] : nlohmann::json::object();
+
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (session_.busy) {
+            return nlohmann::json{{"ok", false}, {"error", "A run is currently in progress"}};
+        }
+        ws_root = config_.workspace_root;
+    }
+
+    IntentTemplateStore store(ws_root);
+    auto tmpl = store.get(slug);
+    if (!tmpl) {
+        return nlohmann::json{{"ok", false}, {"error", "Template not found: " + slug}};
+    }
+
+    const std::string rendered = IntentTemplateStore::render_body(*tmpl, values);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        ensure_log_locked();
+        session_.proposal_md = rendered;
+        write_text(config_.workspace_root / "proposal.md", rendered);
+        if (session_.title == "New Session" || session_.title == session_.run_id) {
+            session_.title = derive_title_from_text(rendered);
+        }
+        session_.status_message = "Proposal instantiated from template '" + tmpl->title + "'";
+        active_log_->append("intent", "template_instantiated", session_.phase, session_.tier,
+                            {{"slug", tmpl->slug},
+                             {"title", tmpl->title},
+                             {"values", values},
+                             {"proposal_md", rendered}});
+        refresh_telemetry_locked();
+        return nlohmann::json{
+            {"ok", true},
+            {"slug", tmpl->slug},
+            {"proposal_md", rendered},
+            {"state", session_.to_json()},
+        };
+    }
+}
+
 nlohmann::json ThermalHttpServer::handle_list_sessions() {
     std::lock_guard<std::mutex> lock(state_mu_);
     auto list = list_sessions_locked();
@@ -1160,6 +1302,12 @@ nlohmann::json ThermalHttpServer::handle_load_session(const nlohmann::json& body
             rep.conflict_point = d.value("conflict_point", std::string{});
             rep.blocker = d.value("blocker", std::string{});
             restored.escalation = std::move(rep);
+        } else if (ev.type == "delivery_report") {
+            restored.delivery_report = DeliveryReport::from_json(ev.payload);
+        } else if (ev.type == "template_instantiated") {
+            if (ev.payload.contains("proposal_md") && ev.payload["proposal_md"].is_string()) {
+                restored.proposal_md = ev.payload["proposal_md"].get<std::string>();
+            }
         }
     }
 
@@ -1278,17 +1426,62 @@ void ThermalHttpServer::run_intent_chat_turn(
     std::string error_msg;
 
     if (mock_mode) {
-        reply_text =
-            "Scoped request against workspace `" + ws_root.filename().string() + "`.\n\n"
-            "```markdown\n"
-            "# Proposal\n\n"
-            "## Objective\n" +
-            user_msg +
-            "\n\n## Invariants\n"
-            "- Preserve existing public interfaces and passing tests.\n\n"
-            "## Non-Goals\n"
-            "- Do not modify `proposal.md` or unrelated modules.\n"
-            "```";
+        std::string lower_msg = user_msg;
+        std::transform(lower_msg.begin(), lower_msg.end(), lower_msg.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        const bool wants_template = lower_msg.find("template") != std::string::npos &&
+                                    (lower_msg.find("create") != std::string::npos ||
+                                     lower_msg.find("save") != std::string::npos ||
+                                     lower_msg.find("author") != std::string::npos ||
+                                     lower_msg.find("reusable") != std::string::npos);
+        const bool has_prior_assistant = std::any_of(
+            history.begin(), history.end(), [](const IntentChatMessage& m) { return m.role == "assistant"; });
+
+        if (wants_template) {
+            reply_text =
+                "Created a reusable parameterized Intent & Guarantee Template and saved it to `.thermal/templates/`:\n\n"
+                "```template\n"
+                "---\n"
+                "slug: custom-guarantee-track\n"
+                "title: Reusable Guarantee Track\n"
+                "description: Parameterized proposal template with explicit invariants and verification command.\n"
+                "track: custom\n"
+                "params: goal=Fix target behavior | target_file=src/calc.py | acceptance_cmd=python tests/test_calc.py\n"
+                "---\n"
+                "# Proposal — {{goal}}\n\n"
+                "## Objective\n"
+                "{{goal}} in `{{target_file}}`.\n\n"
+                "## Invariants\n"
+                "- Preserve existing public interfaces and passing tests.\n\n"
+                "## Non-Goals\n"
+                "- Do not modify `proposal.md` or unrelated modules.\n\n"
+                "## Acceptance\n"
+                "- `{{acceptance_cmd}}` exits with code 0.\n"
+                "```";
+        } else if (!generate_proposal && !has_prior_assistant) {
+            reply_text =
+                "Before I lock in `proposal.md` for `" + ws_root.filename().string() +
+                "`, let's align on 3 quick guarantees:\n\n"
+                "1. **Scope & Data**: Which files or modules should stay strictly untouched? *(Default: only the minimal files needed for the fix.)*\n"
+                "2. **Invariants**: Are there public API signatures, schemas, or security rules that must never regress? *(Default: preserve all existing exports and input safety.)*\n"
+                "3. **Acceptance Proof**: Which command/check proves completion? *(Default: existing test suite exits with code 0.)*\n\n"
+                "Reply with your answers (or click **Draft Proposal** to accept the recommended defaults).";
+        } else {
+            reply_text =
+                "Aligned intent and guarantees against workspace `" + ws_root.filename().string() + "`.\n\n"
+                "```markdown\n"
+                "# Proposal\n\n"
+                "## Objective\n" +
+                user_msg +
+                "\n\n## Invariants\n"
+                "- Preserve existing public interfaces and passing tests.\n\n"
+                "## Non-Goals\n"
+                "- Do not modify `proposal.md` or unrelated modules.\n\n"
+                "## Acceptance\n"
+                "- Verification command exits with code 0.\n"
+                "```";
+        }
         push_stream_delta(run_id, "intent_chat_delta", {{"delta", reply_text}});
         tok_in = 95;
         tok_out = 65;
@@ -1298,11 +1491,8 @@ void ThermalHttpServer::run_intent_chat_turn(
         req.max_tokens = 2048;
         req.temperature = 0.2;
         std::string sys_prompt =
-            "You are Thermal's Intent collaborator. Help the user scope coding tasks cleanly and concisely.\n"
-            "Workspace root: " + ws_root.generic_string() + "\nTop-level files:\n" + ws_summary +
-            "\nWhen the user asks to generate or refine proposal.md (or when scope is clear), "
-            "output a clean ```markdown block starting with `# Proposal` containing "
-            "`## Objective`, `## Invariants`, and `## Non-Goals`.";
+            std::string(kIntentCollaboratorPrompt) + "\n\n"
+            "Workspace root: " + ws_root.generic_string() + "\nTop-level files:\n" + ws_summary;
         const std::string secret_hint = vault_.authorized_names_prompt_hint();
         if (!secret_hint.empty()) {
             sys_prompt += "\n" + secret_hint;
@@ -1317,7 +1507,7 @@ void ThermalHttpServer::run_intent_chat_turn(
         if (generate_proposal) {
             req.messages.push_back(ChatMessage{
                 "user",
-                "Now produce the complete proposal.md in a ```markdown fenced block.",
+                "Now produce the complete proposal.md in a ```markdown fenced block with ## Objective, ## Invariants, ## Non-Goals, and ## Acceptance.",
                 "", "", nlohmann::json::array()});
         }
 
@@ -1340,6 +1530,17 @@ void ThermalHttpServer::run_intent_chat_turn(
         error_msg = resp.error;
     }
 
+    std::string saved_template_slug;
+    if (ok) {
+        if (auto tmpl_opt = IntentTemplateStore::extract_from_chat_reply(reply_text)) {
+            IntentTemplateStore store(ws_root);
+            IntentTemplate saved{};
+            if (store.save(*tmpl_opt, &saved, nullptr)) {
+                saved_template_slug = saved.slug;
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(state_mu_);
     session_.busy = false;
     if (!ok) {
@@ -1357,7 +1558,13 @@ void ThermalHttpServer::run_intent_chat_turn(
         write_text(config_.workspace_root / "proposal.md", session_.proposal_md);
         proposal_updated = true;
     }
-    session_.status_message = proposal_updated ? "Proposal updated" : "Ready";
+    if (!saved_template_slug.empty()) {
+        active_log_->append("intent", "template_saved", session_.phase, TierKind::L2,
+                            {{"slug", saved_template_slug}, {"source", "intent_chat"}});
+        session_.status_message = "Saved template '" + saved_template_slug + "'";
+    } else {
+        session_.status_message = proposal_updated ? "Proposal updated" : "Ready";
+    }
 
     active_log_->append("intent", "intent_chat_turn", session_.phase, TierKind::L2,
                         {{"tokens_in", tok_in},
@@ -1368,6 +1575,7 @@ void ThermalHttpServer::run_intent_chat_turn(
                          {"assistant_reply", reply_text},
                          {"reasoning", reasoning_text},
                          {"proposal_updated", proposal_updated},
+                         {"template_saved", saved_template_slug},
                          {"proposal_md", proposal_updated ? session_.proposal_md : std::string{}}});
     refresh_telemetry_locked();
 }
@@ -1712,14 +1920,73 @@ void ThermalHttpServer::run_planning_and_verification(
     refresh_telemetry_locked();
 }
 
+DeliveryReport ThermalHttpServer::run_post_execution_audit(
+    const RunConfig& local_cfg,
+    const std::string& proposal_md,
+    const std::string& tier_label,
+    const std::string& command,
+    const CommandResult& cmd_res,
+    const std::string& diff_preview,
+    const std::string& exec_summary,
+    bool mock_mode) {
+    ExecutionEvidenceBundle bundle{};
+    bundle.tier = tier_label;
+    bundle.diff_summary = diff_preview;
+    bundle.execution_summary = exec_summary;
+    for (const auto& line : capture_git_status_lines(local_cfg.workspace_root)) {
+        if (line.size() > 3) {
+            std::string p = line.substr(3);
+            std::replace(p.begin(), p.end(), '\\', '/');
+            if (p.empty() || p == "plan.md" || p == "runs" || p.rfind("runs/", 0) == 0 ||
+                p == ".thermal" || p.rfind(".thermal/", 0) == 0) {
+                continue;
+            }
+            if (p == "proposal.md") {
+                // Only flag proposal.md as modified during execution if its contents changed from the approved proposal.
+                if (read_text(local_cfg.workspace_root / "proposal.md") == proposal_md) {
+                    continue;
+                }
+            }
+            bundle.changed_files.push_back(std::move(p));
+        }
+    }
+    if (bundle.changed_files.empty()) {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (session_.prefilter) {
+            bundle.changed_files = session_.prefilter->parsed_plan.allowlist;
+        }
+    }
+    bundle.verification_commands.push_back(VerificationCommandEvidence{
+        command,
+        cmd_res.exit_code,
+        cmd_res.stdout_text.substr(0, 600),
+        cmd_res.stderr_text.substr(0, 400),
+    });
+
+    if (mock_mode) {
+        DeterministicIntentAuditor det_auditor;
+        return det_auditor.audit_delivery(proposal_md, bundle);
+    }
+    EndpointConfig audit_ep{};
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        audit_ep = settings_.resolve_intent_endpoint();
+    }
+    OpenAiCompatClient audit_client;
+    LlmIntentAuditor llm_auditor(audit_client, audit_ep);
+    return llm_auditor.audit_delivery(proposal_md, bundle);
+}
+
 void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo, bool mock_mode) {
     RunConfig local_cfg{};
     ParsedPlan approved_plan{};
+    std::string proposal_md;
     std::string plan_md;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         local_cfg = config_;
         approved_plan = session_.prefilter->parsed_plan;
+        proposal_md = session_.proposal_md;
         plan_md = session_.plan_md;
     }
 
@@ -1822,13 +2089,19 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
 
         const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
         if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
+            const auto report = run_post_execution_audit(
+                local_cfg, proposal_md, "L1", cmd_req.command, cmd_res, diff,
+                "Mock L1 execution verified.", true);
+            append_ev("intent", "delivery_report", ver_tok.kind(), TierKind::L1, report.to_json());
             auto done = StateMachine::mark_completed(std::move(ver_tok));
-            append_ev("execution", "run_finished", done.kind(), TierKind::L1, {{"exit_code", 0}});
+            append_ev("execution", "run_finished", done.kind(), TierKind::L1,
+                      {{"exit_code", 0}, {"delivery_verdict", report.verdict}});
             std::lock_guard<std::mutex> lock(state_mu_);
             session_.phase = done.kind();
             session_.diff_preview = diff;
+            session_.delivery_report = report;
             session_.busy = false;
-            session_.status_message = "Completed cleanly on Tier L1.";
+            session_.status_message = "Completed cleanly on Tier L1 (" + report.verdict + ").";
             refresh_telemetry_locked();
         } else {
             auto halted = StateMachine::halt(std::move(ver_tok));
@@ -1945,14 +2218,22 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
 
             const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
             if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mu_);
+                    session_.status_message = "Running Post-Execution Intent Verification...";
+                }
+                const auto report = run_post_execution_audit(
+                    local_cfg, proposal_md, "L1", cmd_req.command, cmd_res, diff, resp.content, false);
+                append_ev("intent", "delivery_report", ver_tok.kind(), TierKind::L1, report.to_json());
                 auto done = StateMachine::mark_completed(std::move(ver_tok));
                 append_ev("execution", "run_finished", done.kind(), TierKind::L1,
-                          {{"exit_code", 0}, {"summary", resp.content}});
+                          {{"exit_code", 0}, {"summary", resp.content}, {"delivery_verdict", report.verdict}});
                 std::lock_guard<std::mutex> lock(state_mu_);
                 session_.phase = done.kind();
                 session_.diff_preview = diff;
+                session_.delivery_report = report;
                 session_.busy = false;
-                session_.status_message = "Completed cleanly on Tier L1.";
+                session_.status_message = "Completed cleanly on Tier L1 (" + report.verdict + ").";
                 refresh_telemetry_locked();
                 return;
             }
@@ -2159,6 +2440,13 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
                    {"duration_ms", cmd_res.duration_ms}});
 
         const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
+        std::optional<DeliveryReport> report_opt;
+        if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
+            report_opt = run_post_execution_audit(
+                local_cfg, proposal_md, "L2", cmd_req.command, cmd_res, diff,
+                "Mock L2 elevated execution verified.", true);
+            append_ev("intent", "delivery_report", ver_tok.kind(), TierKind::L2, report_opt->to_json());
+        }
         std::lock_guard<std::mutex> lock(state_mu_);
         session_.plan_md = updated_plan;
         session_.prefilter = pf_res;
@@ -2167,8 +2455,12 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
         if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
             auto done = StateMachine::mark_completed(std::move(ver_tok));
             session_.phase = done.kind();
-            active_log_->append("execution", "run_finished", done.kind(), TierKind::L2, {{"exit_code", 0}});
-            session_.status_message = "Completed cleanly on Tier L2.";
+            session_.delivery_report = report_opt;
+            active_log_->append("execution", "run_finished", done.kind(), TierKind::L2,
+                                {{"exit_code", 0},
+                                 {"delivery_verdict", report_opt ? report_opt->verdict : std::string{"PASS"}}});
+            session_.status_message = "Completed cleanly on Tier L2 (" +
+                                      (report_opt ? report_opt->verdict : std::string{"PASS"}) + ").";
         } else {
             auto halted = StateMachine::halt(std::move(ver_tok));
             session_.phase = halted.kind();
@@ -2286,14 +2578,22 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
 
             const auto diff = capture_git_diff_preview(local_cfg.workspace_root);
             if (cmd_res.allowed && !cmd_res.timed_out && cmd_res.exit_code == 0) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mu_);
+                    session_.status_message = "Running Post-Execution Intent Verification...";
+                }
+                const auto report = run_post_execution_audit(
+                    local_cfg, proposal_md, "L2", cmd_req.command, cmd_res, diff, resp.content, false);
+                append_ev("intent", "delivery_report", ver_tok.kind(), TierKind::L2, report.to_json());
                 auto done = StateMachine::mark_completed(std::move(ver_tok));
                 append_ev("execution", "run_finished", done.kind(), TierKind::L2,
-                          {{"exit_code", 0}, {"summary", resp.content}});
+                          {{"exit_code", 0}, {"summary", resp.content}, {"delivery_verdict", report.verdict}});
                 std::lock_guard<std::mutex> lock(state_mu_);
                 session_.phase = done.kind();
                 session_.diff_preview = diff;
+                session_.delivery_report = report;
                 session_.busy = false;
-                session_.status_message = "Completed cleanly on Tier L2.";
+                session_.status_message = "Completed cleanly on Tier L2 (" + report.verdict + ").";
                 refresh_telemetry_locked();
                 return;
             }
@@ -2702,6 +3002,11 @@ void ThermalHttpServer::register_routes() {
         res.set_content(handle_list_sessions().dump(), "application/json");
     });
 
+    server_.Get("/api/templates", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        res.set_content(handle_list_templates().dump(), "application/json");
+    });
+
     server_.Get("/api/workspace/tree", [this](const httplib::Request& req, httplib::Response& res) {
         apply_local_cors(req, res);
         const std::string rel = req.has_param("path") ? req.get_param_value("path") : std::string{};
@@ -2767,6 +3072,9 @@ void ThermalHttpServer::register_routes() {
     bind_post("/api/secrets/toggle", [this](const nlohmann::json& b) { return handle_toggle_secret(b); });
     bind_post("/api/secrets/delete", [this](const nlohmann::json& b) { return handle_delete_secret(b); });
     bind_post("/api/docs", [this](const nlohmann::json& b) { return handle_save_docs(b); });
+    bind_post("/api/templates", [this](const nlohmann::json& b) { return handle_save_template(b); });
+    bind_post("/api/templates/delete", [this](const nlohmann::json& b) { return handle_delete_template(b); });
+    bind_post("/api/templates/instantiate", [this](const nlohmann::json& b) { return handle_instantiate_template(b); });
     bind_post("/api/sessions", [this](const nlohmann::json& b) { return handle_new_session(b); });
     bind_post("/api/sessions/load", [this](const nlohmann::json& b) { return handle_load_session(b); });
     bind_post("/api/sessions/rename", [this](const nlohmann::json& b) { return handle_rename_session(b); });

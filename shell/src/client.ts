@@ -4,11 +4,14 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  IntentTemplateParam,
   SandboxInfoReply,
   SecretsReply,
   SessionLoadReply,
   SessionsReply,
   SessionState,
+  TemplateInstantiateReply,
+  TemplatesReply,
   WorkspaceFileReply,
   WorkspaceGitReply,
   WorkspaceReply,
@@ -96,6 +99,34 @@ export class HttpBackend implements ThermalBackend {
 
   async saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply> {
     return this.post<ApiReply>("/api/docs", { doc, content });
+  }
+
+  async listTemplates(): Promise<TemplatesReply> {
+    const res = await fetch(`${this.baseUrl}/api/templates`);
+    return (await res.json()) as TemplatesReply;
+  }
+
+  async saveTemplate(payload: {
+    slug?: string;
+    title?: string;
+    description?: string;
+    track?: string;
+    params?: IntentTemplateParam[];
+    body?: string;
+    markdown?: string;
+  }): Promise<TemplatesReply> {
+    return this.post<TemplatesReply>("/api/templates", payload as Record<string, unknown>);
+  }
+
+  async deleteTemplate(slug: string): Promise<TemplatesReply> {
+    return this.post<TemplatesReply>("/api/templates/delete", { slug });
+  }
+
+  async instantiateTemplate(
+    slug: string,
+    values: Record<string, string>
+  ): Promise<TemplateInstantiateReply> {
+    return this.post<TemplateInstantiateReply>("/api/templates/instantiate", { slug, values });
   }
 
   async listSessions(): Promise<SessionsReply> {
@@ -189,6 +220,8 @@ export class HttpBackend implements ThermalBackend {
       "exec_reasoning_delta",
       "intent_chat_turn",
       "intent_chat_error",
+      "template_saved",
+      "template_instantiated",
       "proposal_pushed",
       "llm_turn",
       "tool_call",
@@ -201,6 +234,7 @@ export class HttpBackend implements ThermalBackend {
       "escalated",
       "elevated_to_l2",
       "verification_result",
+      "delivery_report",
       "run_finished",
       "circuit_breaker_halt",
       "git_rollback",

@@ -18,6 +18,7 @@
 #include "thermal/git_manager.hpp"
 #include "thermal/harness.hpp"
 #include "thermal/intent_audit.hpp"
+#include "thermal/intent_template.hpp"
 #include "thermal/jsonl_log.hpp"
 #include "thermal/openai_client.hpp"
 #include "thermal/prefilter.hpp"
@@ -81,6 +82,7 @@ struct BridgeSessionState final {
     std::optional<PreFilterResult> prefilter;
     std::optional<IntentAuditResult> intent_audit;
     std::optional<EscalationReport> escalation;
+    std::optional<DeliveryReport> delivery_report;
     GitSnapshot git_baseline{};
     int plan_rejections{0};
     bool conflict_demo{false};
@@ -152,6 +154,15 @@ private:
         bool mock_mode);
     void run_l1_execution(std::string run_id, bool conflict_demo, bool mock_mode);
     void run_l2_elevation(std::string run_id, bool mock_mode);
+    DeliveryReport run_post_execution_audit(
+        const RunConfig& local_cfg,
+        const std::string& proposal_md,
+        const std::string& tier_label,
+        const std::string& command,
+        const CommandResult& cmd_res,
+        const std::string& diff_preview,
+        const std::string& exec_summary,
+        bool mock_mode);
 
     nlohmann::json handle_get_config();
     nlohmann::json handle_post_config(const nlohmann::json& body);
@@ -167,6 +178,10 @@ private:
     nlohmann::json handle_workspace_file(const std::string& rel_path);
     nlohmann::json handle_workspace_git();
     nlohmann::json handle_save_docs(const nlohmann::json& body);
+    nlohmann::json handle_list_templates();
+    nlohmann::json handle_save_template(const nlohmann::json& body);
+    nlohmann::json handle_delete_template(const nlohmann::json& body);
+    nlohmann::json handle_instantiate_template(const nlohmann::json& body);
     nlohmann::json handle_list_sessions();
     nlohmann::json handle_new_session(const nlohmann::json& body);
     nlohmann::json handle_load_session(const nlohmann::json& body);

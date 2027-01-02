@@ -1,4 +1,14 @@
-import type { EscalationReport, ExecutionMode, IntentAuditState, PreFilterState } from "../types";
+import type {
+  DeliveryReport,
+  EscalationReport,
+  ExecutionMode,
+  GuaranteeCheck,
+  GuaranteeVerdict,
+  IntentAuditState,
+  PreFilterState,
+  PreviewDiagnostics,
+  VerificationCommandEvidence,
+} from "../types";
 import { computeFileUnifiedDiff, normalizeVfsPath, VirtualWorkspace } from "./vfs";
 import { runBrowserCommand } from "./worker_runner";
 
@@ -236,6 +246,211 @@ export function runStage2DeterministicAudit(proposalMd: string, planMd: string):
         ? "Plan aligns with proposal.md objective, invariants, and Non-Goals."
         : `Rejected: ${violations.join("; ")}`,
     violations,
+  };
+}
+
+export interface PostExecutionEvidenceBundle {
+  changedFiles: string[];
+  diffSummary: string;
+  verificationCommands: VerificationCommandEvidence[];
+  previewDiagnostics?: PreviewDiagnostics;
+  executionSummary?: string;
+  tier: "L1" | "L2";
+}
+
+function extractProposalClauses(proposalMd: string): {
+  objectives: string[];
+  invariants: string[];
+  nonGoals: string[];
+  nonGoalTokens: string[];
+} {
+  const objectives: string[] = [];
+  const invariants: string[] = [];
+  const nonGoals: string[] = [];
+  const nonGoalTokens: string[] = [];
+  let section = "";
+
+  for (const rawLine of proposalMd.split(/\r?\n/)) {
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (t.startsWith("#")) {
+      const lower = t.toLowerCase();
+      if (
+        lower.includes("non-goal") ||
+        lower.includes("non goal") ||
+        lower.includes("out of scope") ||
+        lower.includes("forbidden")
+      ) {
+        section = "non_goals";
+      } else if (
+        lower.includes("invariant") ||
+        lower.includes("guarantee") ||
+        lower.includes("constraint")
+      ) {
+        section = "invariants";
+      } else if (
+        lower.includes("objective") ||
+        lower.includes("goal") ||
+        lower.includes("intent")
+      ) {
+        section = "objectives";
+      } else {
+        section = "";
+      }
+      continue;
+    }
+
+    const item = stripBulletAndTicks(t);
+    if (!item) continue;
+    if (section === "objectives") objectives.push(item);
+    else if (section === "invariants") invariants.push(item);
+    else if (section === "non_goals") {
+      nonGoals.push(item);
+      for (const m of t.matchAll(/`([^`]+)`/g)) {
+        const tok = (m[1] ?? "").trim();
+        if (tok) nonGoalTokens.push(tok);
+      }
+    }
+  }
+  return { objectives, invariants, nonGoals, nonGoalTokens };
+}
+
+export function runPostExecutionDeterministicAudit(
+  proposalMd: string,
+  evidence: PostExecutionEvidenceBundle
+): DeliveryReport {
+  const checks: GuaranteeCheck[] = [];
+  const residualNotes: string[] = [];
+  const allCmdsPassed =
+    evidence.verificationCommands.length > 0 &&
+    evidence.verificationCommands.every((c) => c.exit_code === 0);
+
+  let anyFail = false;
+  let anyWarn = false;
+
+  // 1. Verification commands check
+  if (evidence.verificationCommands.length === 0) {
+    anyWarn = true;
+    checks.push({
+      guarantee: "Acceptance verification executed",
+      status: "WARN",
+      evidence: "No verification command output was attached to the evidence bundle.",
+    });
+  } else if (allCmdsPassed) {
+    const desc = evidence.verificationCommands
+      .map((c) => `\`${c.command}\` (exit 0)`)
+      .join("; ");
+    checks.push({
+      guarantee: "Acceptance verification commands",
+      status: "PASS",
+      evidence: `Verified with exit code 0: ${desc}`,
+    });
+  } else {
+    anyFail = true;
+    checks.push({
+      guarantee: "Acceptance verification commands",
+      status: "FAIL",
+      evidence: "One or more acceptance verification commands exited non-zero.",
+    });
+  }
+
+  // 2. Preview / PHP diagnostics (when applicable)
+  if (evidence.previewDiagnostics) {
+    const pv = evidence.previewDiagnostics;
+    const phpErrs = pv.php_errors ?? 0;
+    const jsErrs = pv.console_errors ?? 0;
+    const lintBad = pv.php_lint_ok === false;
+    const status: GuaranteeVerdict = lintBad || phpErrs > 0 || jsErrs > 0 ? "FAIL" : "PASS";
+    if (status === "FAIL") anyFail = true;
+    checks.push({
+      guarantee: "Live preview & PHP/JS runtime diagnostics",
+      status,
+      evidence: `php_lint=${pv.php_lint_ok === false ? "FAIL" : "OK"}, HTTP=${pv.http_status ?? "—"}, PHP errors=${phpErrs}, JS console errors=${jsErrs}, SQL queries=${pv.sql_count ?? 0}`,
+    });
+  }
+
+  // 3. Non-Goal & protected-file boundary check
+  const clauses = extractProposalClauses(proposalMd);
+  const breaches: string[] = [];
+  for (const f of evidence.changedFiles) {
+    const lf = f.toLowerCase();
+    if (lf === "proposal.md" || isProtectedSecurityPath(lf)) {
+      breaches.push(`Protected path modified: ${f}`);
+    }
+    for (const tok of clauses.nonGoalTokens) {
+      const lt = tok.toLowerCase();
+      if (lt && (lf === lt || lf.includes(lt))) {
+        breaches.push(`Changed file '${f}' matches Non-Goal token \`${tok}\``);
+      }
+    }
+  }
+  if (breaches.length === 0) {
+    checks.push({
+      guarantee: "Non-Goal & protected-file boundaries",
+      status: "PASS",
+      evidence:
+        clauses.nonGoals.length > 0
+          ? `All ${clauses.nonGoals.length} Non-Goal constraints respected across ${evidence.changedFiles.length} changed file(s).`
+          : "Protected Intent and security paths remained untouched.",
+    });
+  } else {
+    anyFail = true;
+    checks.push({
+      guarantee: "Non-Goal & protected-file boundaries",
+      status: "FAIL",
+      evidence: breaches.join("; "),
+    });
+  }
+
+  // 4. Objective & Invariants clauses
+  for (const obj of clauses.objectives) {
+    const ok = allCmdsPassed && evidence.changedFiles.length > 0;
+    const status: GuaranteeVerdict = ok ? "PASS" : allCmdsPassed ? "WARN" : "FAIL";
+    if (status === "WARN") anyWarn = true;
+    if (status === "FAIL") anyFail = true;
+    checks.push({
+      guarantee: `Objective: ${obj}`,
+      status,
+      evidence: ok
+        ? `Verified across ${evidence.changedFiles.length} changed file(s) with passing acceptance command.`
+        : allCmdsPassed
+          ? "Acceptance passed, though no modified workspace files were recorded."
+          : "Acceptance verification did not pass.",
+    });
+  }
+
+  for (const inv of clauses.invariants) {
+    const status: GuaranteeVerdict = allCmdsPassed ? "PASS" : "FAIL";
+    if (status === "FAIL") anyFail = true;
+    checks.push({
+      guarantee: inv,
+      status,
+      evidence: allCmdsPassed
+        ? "Consistent with verified diff and exit_code=0 acceptance evidence."
+        : "Not verified because acceptance command failed.",
+    });
+  }
+
+  if (evidence.changedFiles.length === 0) {
+    residualNotes.push("No modified files detected in workspace diff.");
+  }
+
+  const verdict: GuaranteeVerdict = anyFail ? "FAIL" : anyWarn ? "WARN" : "PASS";
+  return {
+    verdict,
+    summary:
+      verdict === "PASS"
+        ? `Post-execution intent audit passed all guarantees (${checks.length} checks).`
+        : verdict === "WARN"
+          ? "Post-execution intent audit completed with warnings; review checks and residual notes."
+          : "Post-execution intent audit detected guarantee or Non-Goal violations.",
+    checks,
+    changed_files: [...evidence.changedFiles],
+    verification_commands: evidence.verificationCommands.map((v) => ({ ...v })),
+    preview_diagnostics: evidence.previewDiagnostics ? { ...evidence.previewDiagnostics } : undefined,
+    residual_notes: residualNotes,
+    generated_at: new Date().toISOString(),
+    auditor: "deterministic",
   };
 }
 

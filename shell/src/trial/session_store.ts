@@ -1,4 +1,5 @@
 import type {
+  DeliveryReport,
   EventRecord,
   IntentAuditState,
   IntentChatMessage,
@@ -24,6 +25,7 @@ export interface PersistedSession {
   prefilter?: PreFilterState;
   intent_audit?: IntentAuditState;
   escalation?: EscalationReport;
+  delivery_report?: DeliveryReport;
 }
 
 const DB_NAME = "thermal_workbench_v1";

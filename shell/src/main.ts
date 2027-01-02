@@ -17,12 +17,14 @@ import {
   renderMainStage,
   type StreamingOverlay,
 } from "./components/stage";
+import { renderTemplatesModal, type TemplateModalDraft } from "./components/templates";
 import { type DetectedSecret, detectSecretInText } from "./secret_patterns";
 import type {
   ConfigTestReply,
   EventRecord,
   ExecutionMode,
   InspectorTab,
+  IntentTemplate,
   LayoutMode,
   LocalEngineStatus,
   MaskedUserConfig,
@@ -39,6 +41,7 @@ const isTrialMode = import.meta.env.VITE_THERMAL_MODE === "trial";
 
 const SLASH_COMMANDS: PopoverOption[] = [
   { label: "/proposal", desc: "Synthesize proposal.md from chat", insert: "/proposal", isCommand: true },
+  { label: "/templates", desc: "Open Intent & Guarantee Templates", insert: "/templates", isCommand: true },
   { label: "/push", desc: "Push proposal.md to Execution stage", insert: "/push", isCommand: true },
   { label: "/approve", desc: "Approve verified plan and run L1", insert: "/approve", isCommand: true },
   { label: "/rollback", desc: "Rollback workspace to Git snapshot", insert: "/rollback", isCommand: true },
@@ -130,6 +133,22 @@ class ThermalWorkbenchApp {
   private paletteOpen = false;
   private paletteQuery = "";
   private paletteIndex = 0;
+
+  // Intent & Guarantee Templates modal state
+  private templatesOpen = false;
+  private templates: IntentTemplate[] = [];
+  private templatesDir = ".thermal/templates/";
+  private tmplDraft: TemplateModalDraft = {
+    mode: "browse",
+    selectedSlug: "",
+    paramValues: {},
+    editSlug: "",
+    editTitle: "",
+    editTrack: "general",
+    editDescription: "",
+    editBody: "",
+    saving: false,
+  };
 
   // Toast
   private toastText = "";
@@ -386,6 +405,9 @@ class ThermalWorkbenchApp {
       ev.type === "plan_approved" ||
       ev.type === "escalated" ||
       ev.type === "elevated_to_l2" ||
+      ev.type === "delivery_report" ||
+      ev.type === "template_saved" ||
+      ev.type === "template_instantiated" ||
       ev.type === "run_finished" ||
       ev.type === "circuit_breaker_halt" ||
       ev.type === "git_rollback"
@@ -446,7 +468,7 @@ class ThermalWorkbenchApp {
     this.render();
   }
 
-  private openInspector(tab: InspectorTab, opts?: { doc?: "proposal" | "plan"; gitDiff?: boolean }): void {
+  private openInspector(tab: InspectorTab, opts?: { doc?: "proposal" | "plan" | "report"; gitDiff?: boolean }): void {
     this.insp.open = true;
     this.insp.tab = tab;
     if (opts?.doc) {
@@ -464,12 +486,127 @@ class ThermalWorkbenchApp {
 
   private syncPhpPreviewOverlay(): void {
     if (!isTrialMode || !this.api?.positionPhpPreview) return;
-    const modalBlocking = this.settingsOpen || this.keysOpen || this.paletteOpen;
+    const modalBlocking = this.settingsOpen || this.keysOpen || this.paletteOpen || this.templatesOpen;
     const hostEl =
       !modalBlocking && this.insp.open && this.insp.tab === "preview"
         ? this.root.querySelector<HTMLElement>("#php-preview-host")
         : null;
     this.api.positionPhpPreview(hostEl);
+  }
+
+  private async openTemplates(prefillFromProposal = false): Promise<void> {
+    this.settingsOpen = false;
+    this.keysOpen = false;
+    this.paletteOpen = false;
+    this.templatesOpen = true;
+    try {
+      const res = await this.api.listTemplates();
+      if (res.ok) {
+        this.templates = res.templates ?? [];
+        this.templatesDir = res.templates_dir ?? this.templatesDir;
+      }
+    } catch {
+      // Keep cached templates
+    }
+
+    if (prefillFromProposal && this.state?.proposal_md?.trim()) {
+      const raw = this.state.proposal_md.trim();
+      const firstHeading = raw.split(/\r?\n/)[0]?.replace(/^#+\s*/, "").trim() || "Custom Proposal Template";
+      this.tmplDraft = {
+        mode: "edit",
+        selectedSlug: this.tmplDraft.selectedSlug,
+        paramValues: {},
+        editSlug: firstHeading.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48),
+        editTitle: firstHeading,
+        editTrack: "custom",
+        editDescription: "Parameterized template saved from proposal.md",
+        editBody: raw,
+        saving: false,
+      };
+    } else {
+      const chosen =
+        this.templates.find((t) => t.slug === this.tmplDraft.selectedSlug) ?? this.templates[0] ?? null;
+      this.tmplDraft.mode = "browse";
+      this.tmplDraft.selectedSlug = chosen?.slug ?? "";
+      this.tmplDraft.paramValues = {};
+      if (chosen) {
+        for (const p of chosen.params) {
+          this.tmplDraft.paramValues[p.name] = p.default_value ?? "";
+        }
+      }
+    }
+    this.render();
+  }
+
+  private syncTemplateEditorInputs(): void {
+    const t = this.root.querySelector<HTMLInputElement>("#tmpl-edit-title");
+    const s = this.root.querySelector<HTMLInputElement>("#tmpl-edit-slug");
+    const tr = this.root.querySelector<HTMLInputElement>("#tmpl-edit-track");
+    const d = this.root.querySelector<HTMLInputElement>("#tmpl-edit-desc");
+    const b = this.root.querySelector<HTMLTextAreaElement>("#tmpl-edit-body");
+    if (t) this.tmplDraft.editTitle = t.value;
+    if (s) this.tmplDraft.editSlug = s.value;
+    if (tr) this.tmplDraft.editTrack = tr.value;
+    if (d) this.tmplDraft.editDescription = d.value;
+    if (b) this.tmplDraft.editBody = b.value;
+  }
+
+  private async handleSaveTemplate(): Promise<void> {
+    this.syncTemplateEditorInputs();
+    if (!this.tmplDraft.editBody.trim()) {
+      this.showToast("Template markdown body cannot be empty.", true);
+      return;
+    }
+    this.tmplDraft.saving = true;
+    this.render();
+    try {
+      const res = await this.api.saveTemplate({
+        slug: this.tmplDraft.editSlug.trim(),
+        title: this.tmplDraft.editTitle.trim(),
+        track: this.tmplDraft.editTrack.trim() || "general",
+        description: this.tmplDraft.editDescription.trim(),
+        body: this.tmplDraft.editBody,
+      });
+      if (!res.ok) {
+        this.showToast(res.error ?? "Failed to save template", true);
+        return;
+      }
+      this.templates = res.templates ?? this.templates;
+      const saved = res.template;
+      this.tmplDraft.mode = "browse";
+      if (saved) {
+        this.tmplDraft.selectedSlug = saved.slug;
+        this.tmplDraft.paramValues = {};
+        for (const p of saved.params) {
+          this.tmplDraft.paramValues[p.name] = p.default_value ?? "";
+        }
+      }
+      this.showToast(`Saved template '${saved?.title ?? this.tmplDraft.editSlug}'.`);
+    } finally {
+      this.tmplDraft.saving = false;
+      this.render();
+    }
+  }
+
+  private async handleApplyTemplate(pushAfter: boolean): Promise<void> {
+    const selected = this.templates.find((t) => t.slug === this.tmplDraft.selectedSlug);
+    if (!selected) return;
+    this.root.querySelectorAll<HTMLInputElement>("[data-tmpl-param]").forEach((inp) => {
+      const k = inp.dataset.tmplParam;
+      if (k) this.tmplDraft.paramValues[k] = inp.value;
+    });
+    const res = await this.api.instantiateTemplate(selected.slug, this.tmplDraft.paramValues);
+    if (!res.ok) {
+      this.showToast(res.error ?? "Failed to instantiate template", true);
+      return;
+    }
+    if (res.state) this.state = res.state;
+    this.templatesOpen = false;
+    this.showToast(`Applied template '${selected.title}' to proposal.md.`);
+    this.render({ autoScrollFeed: true });
+    if (pushAfter) {
+      await this.handlePushProposal();
+    }
   }
 
   private openSettings(tab: SettingsTab = "models"): void {
@@ -603,7 +740,8 @@ class ThermalWorkbenchApp {
         },
       },
       { id: "insp_files", title: "Inspector: Files & Git Diff", shortcut: "Ctrl+I", run: () => this.openInspector("files") },
-      { id: "insp_docs", title: "Inspector: proposal.md / plan.md", run: () => this.openInspector("docs") },
+      { id: "insp_docs", title: "Inspector: proposal.md / plan.md / Delivery Report", run: () => this.openInspector("docs") },
+      { id: "templates", title: "Open Intent & Guarantee Templates", run: () => this.openTemplates(false) },
       { id: "insp_traj", title: "Inspector: Trajectory & Telemetry", run: () => this.openInspector("trajectory") },
       { id: "push_prop", title: "Push proposal.md to Execution", run: () => this.handlePushProposal() },
       { id: "approve_plan", title: "Approve Verified Plan & Run L1", run: () => this.handleApprovePlan() },
@@ -648,6 +786,9 @@ class ThermalWorkbenchApp {
       } else if (e.key === "Escape") {
         if (this.paletteOpen) {
           this.paletteOpen = false;
+          this.render();
+        } else if (this.templatesOpen) {
+          this.templatesOpen = false;
           this.render();
         } else if (this.keysOpen) {
           this.keysOpen = false;
@@ -703,6 +844,9 @@ class ThermalWorkbenchApp {
     switch (cmd) {
       case "/proposal":
         await this.sendChat("", true);
+        break;
+      case "/templates":
+        await this.openTemplates(false);
         break;
       case "/push":
         await this.handlePushProposal();
@@ -1138,6 +1282,15 @@ class ThermalWorkbenchApp {
         })
       : "";
 
+    const templatesHtml = this.templatesOpen
+      ? renderTemplatesModal({
+          open: true,
+          templates: this.templates,
+          templatesDir: this.templatesDir,
+          draft: this.tmplDraft,
+        })
+      : "";
+
     const paletteHtml = renderCommandPalette({
       open: this.paletteOpen,
       query: this.paletteQuery,
@@ -1153,6 +1306,7 @@ class ThermalWorkbenchApp {
       </div>
       ${settingsHtml}
       ${keysHtml}
+      ${templatesHtml}
       ${paletteHtml}
       <div id="app-toast" class="toast ${this.toastText ? "" : "hidden"} ${this.toastIsErr ? "err" : ""}">${this.toastText}</div>
     `;
@@ -1207,6 +1361,12 @@ class ThermalWorkbenchApp {
     });
     this.root.querySelector("#btn-open-settings")?.addEventListener("click", () => {
       this.openSettings("models");
+    });
+    this.root.querySelector("#btn-open-templates")?.addEventListener("click", () => {
+      void this.openTemplates(false);
+    });
+    this.root.querySelector("#btn-topbar-templates")?.addEventListener("click", () => {
+      void this.openTemplates(false);
     });
     this.root.querySelector("#btn-open-keys")?.addEventListener("click", () => {
       void this.openKeys();
@@ -1309,9 +1469,16 @@ class ThermalWorkbenchApp {
     });
     this.root.querySelectorAll<HTMLElement>("[data-open-doc]").forEach((el) => {
       el.addEventListener("click", () => {
-        const doc = el.dataset.openDoc === "plan" ? "plan" : "proposal";
+        const raw = el.dataset.openDoc;
+        const doc = raw === "plan" ? "plan" : raw === "report" ? "report" : "proposal";
         this.openInspector("docs", { doc });
       });
+    });
+    this.root.querySelector("#btn-save-proposal-as-template")?.addEventListener("click", () => {
+      void this.openTemplates(true);
+    });
+    this.root.querySelector("#btn-doc-save-template")?.addEventListener("click", () => {
+      void this.openTemplates(true);
     });
     this.root.querySelector("#btn-push-proposal")?.addEventListener("click", () => void this.handlePushProposal());
     this.root.querySelector("#btn-push-proposal-exec")?.addEventListener("click", () => void this.handlePushProposal());
@@ -1517,12 +1684,14 @@ class ThermalWorkbenchApp {
     // Docs tab controls
     this.root.querySelectorAll<HTMLElement>("[data-doc-tab]").forEach((el) => {
       el.addEventListener("click", () => {
-        this.insp.activeDoc = el.dataset.docTab === "plan" ? "plan" : "proposal";
+        const raw = el.dataset.docTab;
+        this.insp.activeDoc = raw === "plan" ? "plan" : raw === "report" ? "report" : "proposal";
         this.insp.editingDoc = false;
         this.render();
       });
     });
     this.root.querySelector("#btn-edit-doc")?.addEventListener("click", () => {
+      if (this.insp.activeDoc === "report") return;
       this.insp.docDraft =
         this.insp.activeDoc === "proposal" ? (this.state?.proposal_md ?? "") : (this.state?.plan_md ?? "");
       this.insp.editingDoc = true;
@@ -1533,6 +1702,7 @@ class ThermalWorkbenchApp {
       this.render();
     });
     this.root.querySelector("#btn-save-doc")?.addEventListener("click", async () => {
+      if (this.insp.activeDoc === "report") return;
       const ta = this.root.querySelector<HTMLTextAreaElement>("#docs-editor-ta");
       const content = ta?.value ?? this.insp.docDraft;
       const res = await this.api.saveDoc(this.insp.activeDoc, content);
@@ -1841,6 +2011,121 @@ class ThermalWorkbenchApp {
         const p = el.dataset.pickRecent;
         if (p) void this.switchWorkspace(p);
       });
+    });
+
+    // Templates Modal events
+    this.root.querySelector("#templates-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.templatesOpen = false;
+        this.render();
+      }
+    });
+    this.root.querySelector("#btn-close-templates")?.addEventListener("click", () => {
+      this.templatesOpen = false;
+      this.render();
+    });
+    this.root.querySelector("#btn-coauthor-template-chat")?.addEventListener("click", () => {
+      this.templatesOpen = false;
+      this.stageMode = "intent";
+      this.composerText =
+        "Help me author a reusable parameterized Intent & Guarantee Template for my track. Ask 2-3 clarifying questions on parameters, invariants, Non-Goals, and acceptance checks, then emit a ```template block.";
+      this.render();
+      this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+    });
+    this.root.querySelector("#btn-new-template")?.addEventListener("click", () => {
+      this.tmplDraft = {
+        mode: "edit",
+        selectedSlug: this.tmplDraft.selectedSlug,
+        paramValues: {},
+        editSlug: "",
+        editTitle: "",
+        editTrack: "general",
+        editDescription: "",
+        editBody:
+          "# Proposal — {{feature_name}}\n\n" +
+          "## Objective\nDescribe the goal for {{feature_name}}.\n\n" +
+          "## Invariants\n- Preserve existing public interfaces.\n\n" +
+          "## Non-Goals\n- Do not modify `proposal.md`.\n\n" +
+          "## Acceptance\n- `{{test_command}}` exits with code 0.\n",
+        saving: false,
+      };
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-select-tmpl]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const slug = el.dataset.selectTmpl ?? "";
+        const chosen = this.templates.find((t) => t.slug === slug);
+        if (!chosen) return;
+        this.tmplDraft.mode = "browse";
+        this.tmplDraft.selectedSlug = chosen.slug;
+        this.tmplDraft.paramValues = {};
+        for (const p of chosen.params) {
+          this.tmplDraft.paramValues[p.name] = p.default_value ?? "";
+        }
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLInputElement>("[data-tmpl-param]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const k = inp.dataset.tmplParam;
+        if (!k) return;
+        this.tmplDraft.paramValues[k] = inp.value;
+        const selected = this.templates.find((t) => t.slug === this.tmplDraft.selectedSlug);
+        const previewBox = this.root.querySelector<HTMLElement>(".tmpl-preview-box");
+        if (selected && previewBox) {
+          let text = selected.body;
+          for (const p of selected.params) {
+            const val = (this.tmplDraft.paramValues[p.name] ?? "").trim() || (p.default_value ?? "").trim() || `<${p.name}>`;
+            text = text.replace(
+              new RegExp(`\\{\\{\\s*${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\}\\}`, "g"),
+              val
+            );
+          }
+          previewBox.textContent = text;
+        }
+      });
+    });
+    this.root.querySelector("#btn-edit-selected-template")?.addEventListener("click", () => {
+      const chosen = this.templates.find((t) => t.slug === this.tmplDraft.selectedSlug);
+      if (!chosen) return;
+      this.tmplDraft = {
+        mode: "edit",
+        selectedSlug: chosen.slug,
+        paramValues: { ...this.tmplDraft.paramValues },
+        editSlug: chosen.builtin ? `${chosen.slug}-custom` : chosen.slug,
+        editTitle: chosen.builtin ? `${chosen.title} (Custom)` : chosen.title,
+        editTrack: chosen.track,
+        editDescription: chosen.description,
+        editBody: chosen.body,
+        saving: false,
+      };
+      this.render();
+    });
+    this.root.querySelector("#btn-delete-selected-template")?.addEventListener("click", async () => {
+      const slug = this.tmplDraft.selectedSlug;
+      if (!slug) return;
+      const res = await this.api.deleteTemplate(slug);
+      if (!res.ok) {
+        this.showToast(res.error ?? "Failed to delete template", true);
+        return;
+      }
+      this.templates = res.templates ?? [];
+      this.tmplDraft.selectedSlug = this.templates[0]?.slug ?? "";
+      this.showToast(`Deleted template '${slug}'.`);
+      this.render();
+    });
+    this.root.querySelector("#btn-cancel-edit-template")?.addEventListener("click", () => {
+      this.tmplDraft.mode = "browse";
+      this.render();
+    });
+    this.root.querySelector("#btn-save-template")?.addEventListener("click", () => {
+      void this.handleSaveTemplate();
+    });
+    this.root.querySelector("#btn-apply-template")?.addEventListener("click", () => {
+      void this.handleApplyTemplate(false);
+    });
+    this.root.querySelector("#btn-apply-and-push-template")?.addEventListener("click", () => {
+      void this.handleApplyTemplate(true);
     });
 
     // Command Palette events

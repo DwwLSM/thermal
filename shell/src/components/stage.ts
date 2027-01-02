@@ -2,6 +2,7 @@ import { countDiffStats, renderUnifiedDiff } from "../diff_view";
 import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from "../markdown";
 import type { DetectedSecret } from "../secret_patterns";
 import type {
+  DeliveryReport,
   EventRecord,
   LayoutMode,
   LocalEngineStatus,
@@ -160,6 +161,79 @@ function renderVerificationCard(ev: EventRecord): string {
   `;
 }
 
+export function renderDeliveryReportCard(report: DeliveryReport): string {
+  const verdictCls =
+    report.verdict === "PASS" ? "ok" : report.verdict === "WARN" ? "warn" : "fail";
+  const dotCls =
+    report.verdict === "PASS" ? "success" : report.verdict === "WARN" ? "warn" : "error";
+  const cardCls =
+    report.verdict === "PASS" ? "completed" : report.verdict === "WARN" ? "escalated" : "escalated";
+
+  const checkRows = report.checks
+    .map((c) => {
+      const cls = c.status === "PASS" ? "ok" : c.status === "WARN" ? "warn" : "fail";
+      return `
+        <div class="delivery-check-row">
+          <span class="exit-pill ${cls}">${escapeHtml(c.status)}</span>
+          <div class="delivery-check-body">
+            <div class="delivery-check-title">${escapeHtml(c.guarantee)}</div>
+            <div class="delivery-check-evidence">${escapeHtml(c.evidence)}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const fileChips = report.changed_files
+    .map((f) => `<span class="file-chip">${escapeHtml(f)}</span>`)
+    .join("");
+
+  const cmdChips = report.verification_commands
+    .map(
+      (v) =>
+        `<span class="file-chip">$ ${escapeHtml(v.command)} <span class="exit-pill ${
+          v.exit_code === 0 ? "ok" : "fail"
+        }">exit ${v.exit_code}</span></span>`
+    )
+    .join("");
+
+  const pv = report.preview_diagnostics;
+  const pvHtml = pv
+    ? `<div class="delivery-meta-line">Preview: HTTP ${escapeHtml(String(pv.http_status ?? "—"))} · PHP lint ${
+        pv.php_lint_ok === false ? "FAIL" : "OK"
+      } · PHP Err ${pv.php_errors ?? 0} · JS Err ${pv.console_errors ?? 0} · SQL ${pv.sql_count ?? 0}</div>`
+    : "";
+
+  const notesHtml =
+    report.residual_notes.length > 0
+      ? `<div class="delivery-notes"><strong>Residual Notes:</strong><ul>${report.residual_notes
+          .map((n) => `<li>${escapeHtml(n)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+
+  return `
+    <div class="workflow-card delivery-report-card ${cardCls}" id="delivery-report-card">
+      <div class="workflow-head">
+        <div class="workflow-title">
+          <span class="phase-dot ${dotCls}"></span>
+          <span>Post-Execution Intent Verification · Delivery Report</span>
+          <span class="exit-pill ${verdictCls}">${escapeHtml(report.verdict)}</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <span class="tmpl-track-pill">${report.auditor === "llm" ? "Intent Audit (LLM)" : "Deterministic Audit"}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-open-doc="report">Open in Inspector</button>
+        </div>
+      </div>
+      <div class="workflow-desc">${escapeHtml(report.summary)}</div>
+      <div class="delivery-checks-list">${checkRows}</div>
+      ${fileChips ? `<div class="workflow-chips">${fileChips}</div>` : ""}
+      ${cmdChips ? `<div class="workflow-chips">${cmdChips}</div>` : ""}
+      ${pvHtml}
+      ${notesHtml}
+    </div>
+  `;
+}
+
 function renderIntentStream(params: {
   state: SessionState | null;
   config: MaskedUserConfig | null;
@@ -239,7 +313,7 @@ function renderIntentStream(params: {
         <div class="starter-chips">
           <button type="button" class="starter-chip" data-starter="Inspect this repository and draft a proposal to fix the failing test.">Fix failing test</button>
           <button type="button" class="starter-chip" data-starter="Review the workspace architecture and suggest a focused refactoring proposal.">Refactor module</button>
-          <button type="button" class="starter-chip" data-starter="Add unit test coverage for the core functions without changing public APIs.">Add unit tests</button>
+          <button type="button" class="starter-chip" data-starter="Help me create a reusable parameterized Intent & Guarantee Template for my workflow.">Create Intent Template</button>
         </div>
       </div>
     `);
@@ -302,7 +376,10 @@ function renderIntentStream(params: {
       <div class="workflow-card">
         <div class="workflow-head">
           <div class="workflow-title"><span class="phase-dot success"></span>Proposal Ready</div>
-          <button type="button" class="btn btn-ghost btn-sm" data-open-doc="proposal">Inspect proposal.md</button>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-save-proposal-as-template">Save as Template</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-open-doc="proposal">Inspect proposal.md</button>
+          </div>
         </div>
         <div class="workflow-desc">${renderMarkdown(firstLine.slice(0, 180))}</div>
         <div class="workflow-actions">
@@ -310,6 +387,10 @@ function renderIntentStream(params: {
         </div>
       </div>
     `);
+  }
+
+  if (state?.delivery_report) {
+    items.push(renderDeliveryReportCard(state.delivery_report));
   }
 
   return items.join("");
@@ -458,8 +539,11 @@ function renderExecutionStream(params: {
     `);
   }
 
-  // Inline Completion Card
+  // Inline Completion Card + Post-Execution Delivery Report
   if (state?.phase === "Completed") {
+    if (state.delivery_report) {
+      items.push(renderDeliveryReportCard(state.delivery_report));
+    }
     items.push(`
       <div class="workflow-card completed">
         <div class="workflow-head">
@@ -652,6 +736,14 @@ export function renderMainStage(params: {
           >
             <span class="phase-dot ${sbLevel === "full" ? "success" : sbLevel === "partial" ? "warn" : "error"}"></span>
             <span>${escapeHtml(sbMode)}${sbStrict ? " · strict" : ""} · ${escapeHtml(sbLevel)}</span>
+          </button>
+          <button
+            type="button"
+            class="pill-btn"
+            id="btn-topbar-templates"
+            title="Intent & Guarantee Templates"
+          >
+            📋 Templates
           </button>
           <button
             type="button"

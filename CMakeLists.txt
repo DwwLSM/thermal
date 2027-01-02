@@ -95,6 +95,7 @@ add_library(thermal_core STATIC
     core/src/harness.cpp
     core/src/http_server.cpp
     core/src/intent_audit.cpp
+    core/src/intent_template.cpp
     core/src/jsonl_log.cpp
     core/src/openai_client.cpp
     core/src/prefilter.cpp
@@ -190,4 +191,8 @@ if(BUILD_TESTING)
     add_executable(test_secret_vault tests/test_secret_vault.cpp)
     target_link_libraries(test_secret_vault PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME secret_vault COMMAND test_secret_vault)
+
+    add_executable(test_intent_closed_loop tests/test_intent_closed_loop.cpp)
+    target_link_libraries(test_intent_closed_loop PRIVATE thermal_core thermal_warnings thermal_test_opts)
+    add_test(NAME intent_closed_loop COMMAND test_intent_closed_loop)
 endif()

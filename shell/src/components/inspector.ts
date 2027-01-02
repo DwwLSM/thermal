@@ -1,5 +1,6 @@
 import { renderUnifiedDiff } from "../diff_view";
 import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from "../markdown";
+import { renderDeliveryReportCard } from "./stage";
 import type {
   EventRecord,
   InspectorTab,
@@ -20,7 +21,7 @@ export interface InspectorState {
   selectedFileTruncated: boolean;
   showGitDiff: boolean;
   gitInfo: WorkspaceGitReply | null;
-  activeDoc: "proposal" | "plan";
+  activeDoc: "proposal" | "plan" | "report";
   editingDoc: boolean;
   docDraft: string;
 }
@@ -129,32 +130,45 @@ export function renderInspectorDrawer(params: {
     `;
   } else if (insp.tab === "docs") {
     const rawDoc =
-      insp.activeDoc === "proposal" ? (state?.proposal_md ?? "") : (state?.plan_md ?? "");
-    const contentHtml = insp.editingDoc
-      ? `<textarea class="docs-editor" id="docs-editor-ta">${escapeHtml(insp.docDraft)}</textarea>`
-      : rawDoc.trim()
-        ? renderMarkdown(rawDoc)
-        : `<div style="color:var(--text-muted);font-size:13px">No <code>${insp.activeDoc}.md</code> yet. Chat in Intent or click Edit to write one.</div>`;
+      insp.activeDoc === "proposal"
+        ? (state?.proposal_md ?? "")
+        : insp.activeDoc === "plan"
+          ? (state?.plan_md ?? "")
+          : "";
+    const contentHtml =
+      insp.activeDoc === "report"
+        ? state?.delivery_report
+          ? renderDeliveryReportCard(state.delivery_report)
+          : `<div style="color:var(--text-muted);font-size:13px">No Delivery Report yet. Complete an execution run to trigger Post-Execution Intent Verification.</div>`
+        : insp.editingDoc
+          ? `<textarea class="docs-editor" id="docs-editor-ta">${escapeHtml(insp.docDraft)}</textarea>`
+          : rawDoc.trim()
+            ? renderMarkdown(rawDoc)
+            : `<div style="color:var(--text-muted);font-size:13px">No <code>${insp.activeDoc}.md</code> yet. Chat in Intent or click Edit to write one.</div>`;
 
     bodyHtml = `
       <div class="docs-toolbar">
         <div class="segmented">
           <button type="button" class="seg-btn ${insp.activeDoc === "proposal" ? "active" : ""}" data-doc-tab="proposal">proposal.md</button>
           <button type="button" class="seg-btn ${insp.activeDoc === "plan" ? "active" : ""}" data-doc-tab="plan">plan.md</button>
+          <button type="button" class="seg-btn ${insp.activeDoc === "report" ? "active" : ""}" data-doc-tab="report">Report${state?.delivery_report ? ` (${escapeHtml(state.delivery_report.verdict)})` : ""}</button>
         </div>
         <div style="display:flex;gap:6px">
           ${
-            insp.editingDoc
-              ? `<button type="button" class="btn btn-primary btn-sm" id="btn-save-doc">Save</button>
-                 <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-doc">Cancel</button>`
-              : `<button type="button" class="btn btn-ghost btn-sm" id="btn-edit-doc">Edit</button>
-                 ${
-                   insp.activeDoc === "proposal" && rawDoc.trim()
-                     ? `<button type="button" class="btn btn-primary btn-sm" id="btn-doc-push">Push</button>`
-                     : insp.activeDoc === "plan" && rawDoc.trim()
-                       ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-doc-verify">Verify</button>`
-                       : ""
-                 }`
+            insp.activeDoc === "report"
+              ? ""
+              : insp.editingDoc
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-save-doc">Save</button>
+                   <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-doc">Cancel</button>`
+                : `<button type="button" class="btn btn-ghost btn-sm" id="btn-edit-doc">Edit</button>
+                   ${
+                     insp.activeDoc === "proposal" && rawDoc.trim()
+                       ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-doc-save-template" title="Save proposal.md as reusable template">Template</button>
+                          <button type="button" class="btn btn-primary btn-sm" id="btn-doc-push">Push</button>`
+                       : insp.activeDoc === "plan" && rawDoc.trim()
+                         ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-doc-verify">Verify</button>`
+                         : ""
+                   }`
           }
         </div>
       </div>

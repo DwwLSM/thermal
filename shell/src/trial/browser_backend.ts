@@ -3,12 +3,17 @@ import type {
   ApiReply,
   ConfigReply,
   ConfigTestReply,
+  DeliveryReport,
   EscalationReport,
   EventRecord,
+  GuaranteeCheck,
+  GuaranteeVerdict,
   IntentAuditState,
   IntentChatMessage,
+  IntentTemplateParam,
   PhpPreviewStatus,
   PreFilterState,
+  PreviewDiagnostics,
   RunTelemetry,
   SandboxInfoReply,
   SecretsReply,
@@ -17,6 +22,9 @@ import type {
   SessionState,
   SessionSummary,
   StreamKind,
+  TemplateInstantiateReply,
+  TemplatesReply,
+  VerificationCommandEvidence,
   WebGpuStatus,
   WorkspaceFileReply,
   WorkspaceGitReply,
@@ -27,6 +35,7 @@ import type {
 } from "../types";
 import {
   BrowserToolRuntime,
+  runPostExecutionDeterministicAudit,
   runStage1PreFilter,
   runStage2DeterministicAudit,
 } from "./gates";
@@ -47,6 +56,11 @@ import {
 } from "./openai_browser";
 import { BrowserSessionStore, PersistedSession } from "./session_store";
 import { BrowserSecretVault } from "./secret_vault";
+import {
+  BrowserTemplateStore,
+  extractTemplateFromReply,
+  renderTemplateBody,
+} from "./template_store";
 import {
   DEFAULT_TRIAL_PROPOSAL,
   pickLocalDirectoryIntoVfs,
@@ -83,8 +97,13 @@ const L2_SYSTEM_PROMPT = [
   "5. Report completion only with exit code 0 evidence from run_cmd.",
 ].join("\n");
 
-const INTENT_SYSTEM_PROMPT =
-  "You are the Intent collaborator for Thermal (UpwardOps). Help the user clarify objectives, invariants, and Non-Goals for their workspace. When asked to generate or update proposal.md, output a complete markdown document inside a ```markdown ... ``` fenced block starting with '# Proposal' containing '## Objective', '## Invariants', and '## Non-Goals'.";
+const INTENT_SYSTEM_PROMPT = [
+  "You are Thermal's Proactive Intent collaborator (UpwardOps) for requirements, invariants, and verifiable guarantees.",
+  "1. Before emitting proposal.md, check whether the user's request leaves open product, data/schema, UI/UX, security/auth, or acceptance choices.",
+  "2. If important choices are open and the user has not explicitly asked to generate proposal.md immediately, ask 2-4 concise, numbered clarifying questions (each with a concrete recommended default) instead of silently guessing.",
+  "3. Once intent and guarantees are aligned (or when asked to generate proposal.md), output a complete ```markdown fenced block starting with '# Proposal' containing '## Objective', '## Invariants', '## Non-Goals', and '## Acceptance'.",
+  "4. If the user asks to create a reusable Intent & Guarantee Template for a domain/track, clarify goals, parameters (`{{param}}`), invariants/guarantees, Non-Goals, and acceptance checks, then emit a ```template fenced block with `---` frontmatter (`slug`, `title`, `description`, `track`, `params`) followed by the parameterized `# Proposal` markdown.",
+].join("\n");
 
 function deriveTitle(text: string): string {
   const first = text.split(/\r?\n/)[0] ?? "";
@@ -348,6 +367,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private readonly vfs: VirtualWorkspace;
   private readonly runtime: BrowserToolRuntime;
   private readonly store: BrowserSessionStore;
+  private readonly templateStore: BrowserTemplateStore;
   private readonly vault: BrowserSecretVault;
   private readonly webllm: WebLlmBrowserEngine;
   private readonly thermalQ4: ThermalQ4BrowserEngine;
@@ -371,6 +391,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private prefilter?: PreFilterState;
   private intentAudit?: IntentAuditState;
   private escalation?: EscalationReport;
+  private deliveryReport?: DeliveryReport;
 
   private events: EventRecord[] = [];
   private seq = 0;
@@ -388,6 +409,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       askPatterns: this.settings.permissions.ask_patterns ?? [],
     });
     this.store = new BrowserSessionStore();
+    this.templateStore = new BrowserTemplateStore();
     this.vault = new BrowserSecretVault();
     this.runtime.setSecretHooks(
       () => this.vault.getAuthorizedEnvMap(),
@@ -436,6 +458,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.prefilter = s.prefilter;
     this.intentAudit = s.intent_audit;
     this.escalation = s.escalation;
+    this.deliveryReport = s.delivery_report;
     this.busy = false;
     this.store.setActiveSessionId(this.runId);
   }
@@ -459,6 +482,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       prefilter: this.prefilter,
       intent_audit: this.intentAudit,
       escalation: this.escalation,
+      delivery_report: this.deliveryReport,
     };
     this.store.setActiveSessionId(this.runId);
     await this.store.put(rec);
@@ -607,6 +631,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       prefilter: this.prefilter,
       intent_audit: this.intentAudit,
       escalation: this.escalation,
+      delivery_report: this.deliveryReport,
     };
   }
 
@@ -1202,29 +1227,88 @@ export class BrowserTrialBackend implements ThermalBackend {
         .slice(0, 12)
         .map((e) => `\`${e.path}\``)
         .join(", ");
-      const generatedProposal = `# Proposal\n\n## Objective\n${
-        trimmed || "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
-      }\n\n## Invariants\n- Preserve existing exports (\`add\`, \`clamp\`, \`formatSum\`).\n- Verify via \`node tests/test_math.js\` in the sandboxed Web Worker.\n\n## Non-Goals\n- Do not modify \`proposal.md\`.\n- Do not expand beyond the approved diff-path allowlist without L2 escalation.\n`;
-      const reply = options.generate_proposal
-        ? `Synthesized \`proposal.md\` grounded in workspace files (${filesList}). Review and click **Push to Exe →**.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``
-        : `Scoped against workspace (${filesList}). Click **Draft Proposal** to write \`proposal.md\`, or disable Offline Demo Mode in Settings to use Browser WebGPU or your external API.`;
+      const lowerMsg = effectiveUserMsg.toLowerCase();
+      const wantsTemplate =
+        lowerMsg.includes("template") &&
+        (lowerMsg.includes("create") ||
+          lowerMsg.includes("save") ||
+          lowerMsg.includes("author") ||
+          lowerMsg.includes("reusable"));
+      const hasPriorAssistant = this.intentMessages.some((m) => m.role === "assistant");
+
+      let reply = "";
+      let proposalUpdated = false;
+      let templateSaved: string | undefined;
+
+      if (wantsTemplate) {
+        const tmplBlock = [
+          "---",
+          "slug: custom-guarantee-track",
+          "title: Reusable Guarantee Track",
+          "description: Parameterized proposal template with explicit invariants and verification command.",
+          "track: custom",
+          "params: goal=Fix add(a, b) sum bug | target_file=src/math.js | acceptance_cmd=node tests/test_math.js",
+          "---",
+          "# Proposal — {{goal}}",
+          "",
+          "## Objective",
+          "{{goal}} in `{{target_file}}`.",
+          "",
+          "## Invariants",
+          "- Preserve existing exports (`add`, `clamp`, `formatSum`).",
+          "- Verify via `{{acceptance_cmd}}` in the sandboxed Web Worker.",
+          "",
+          "## Non-Goals",
+          "- Do not modify `proposal.md`.",
+          "- Do not expand beyond the approved diff-path allowlist without L2 escalation.",
+          "",
+          "## Acceptance",
+          "- `{{acceptance_cmd}}` exits with code 0.",
+        ].join("\n");
+        const savedTmpl = await this.templateStore.save({ markdown: tmplBlock });
+        templateSaved = savedTmpl.slug;
+        reply = `Created and saved reusable template **${savedTmpl.title}** (\`${savedTmpl.slug}\`) to IndexedDB. Open **Templates** to fill parameters and instantiate it anytime.\n\n\`\`\`template\n${tmplBlock}\n\`\`\``;
+        this.emit("intent", "template_saved", {
+          slug: savedTmpl.slug,
+          title: savedTmpl.title,
+          track: savedTmpl.track,
+          source: "intent_chat",
+        });
+      } else if (!options.generate_proposal && !hasPriorAssistant) {
+        reply =
+          `Before I lock in \`proposal.md\` for workspace (${filesList}), let's align on 3 quick guarantees:\n\n` +
+          `1. **Scope & Files**: Should changes stay strictly within the target module? *(Default: minimal surgical diff only.)*\n` +
+          `2. **Invariants & Safety**: Which public APIs, data schemas, or security rules must never regress? *(Default: preserve existing exports and input safety.)*\n` +
+          `3. **Acceptance Proof**: Which command proves completion? *(Default: \`node tests/test_math.js\` or \`php -l\` exits with code 0.)*\n\n` +
+          `Reply with your preferences, or click **Draft Proposal** to accept the recommended defaults.`;
+      } else {
+        const generatedProposal = `# Proposal\n\n## Objective\n${
+          trimmed || "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
+        }\n\n## Invariants\n- Preserve existing exports (\`add\`, \`clamp\`, \`formatSum\`).\n- Verify via \`node tests/test_math.js\` in the sandboxed Web Worker.\n\n## Non-Goals\n- Do not modify \`proposal.md\`.\n- Do not expand beyond the approved diff-path allowlist without L2 escalation.\n\n## Acceptance\n- \`node tests/test_math.js\` exits with code 0.\n`;
+        reply = `Aligned intent and guarantees grounded in workspace files (${filesList}). Review and click **Push to Exe →**.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``;
+        this.proposalMd = generatedProposal;
+        await this.vfs.writeAndSync("proposal.md", generatedProposal);
+        proposalUpdated = true;
+      }
+
       this.intentMessages.push({
         role: "assistant",
         content: reply,
         ts: new Date().toISOString(),
       });
-      let proposalUpdated = false;
-      if (options.generate_proposal) {
-        this.proposalMd = generatedProposal;
-        await this.vfs.writeAndSync("proposal.md", generatedProposal);
-        proposalUpdated = true;
-      }
       this.emit("intent", "intent_chat_turn", {
         mock: true,
         proposal_updated: proposalUpdated,
+        template_saved: templateSaved ?? "",
       });
       await this.persistCurrentSession();
-      return { ok: true, reply, proposal_updated: proposalUpdated, state: this.snapshotState() };
+      return {
+        ok: true,
+        reply,
+        proposal_updated: proposalUpdated,
+        template_saved: templateSaved,
+        state: this.snapshotState(),
+      };
     }
 
     const ep = resolveRoleEndpoint(this.settings, "intent");
@@ -1304,8 +1388,22 @@ export class BrowserTrialBackend implements ThermalBackend {
           proposalUpdated = true;
         }
 
+        let templateSaved: string | undefined;
+        const extractedTmpl = extractTemplateFromReply(res.content);
+        if (extractedTmpl) {
+          const saved = await this.templateStore.save(extractedTmpl);
+          templateSaved = saved.slug;
+          this.emit("intent", "template_saved", {
+            slug: saved.slug,
+            title: saved.title,
+            track: saved.track,
+            source: "intent_chat",
+          });
+        }
+
         this.emit("intent", "intent_chat_turn", {
           proposal_updated: proposalUpdated,
+          template_saved: templateSaved ?? "",
           model: ep.model,
         });
         await this.persistCurrentSession();
@@ -1314,6 +1412,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           reply: res.content,
           reasoning: res.reasoning,
           proposal_updated: proposalUpdated,
+          template_saved: templateSaved,
           state: this.snapshotState(),
         };
       } finally {
@@ -1366,6 +1465,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.prefilter = undefined;
     this.intentAudit = undefined;
     this.escalation = undefined;
+    this.deliveryReport = undefined;
     this.tier = this.settings.planner_tier;
     this.phase = "Planning";
     this.busy = true;
@@ -1778,10 +1878,24 @@ export class BrowserTrialBackend implements ThermalBackend {
     });
 
     if (exitCode === 0) {
+      await this.runPostExecutionDeliveryAudit(
+        "L1",
+        [
+          {
+            command: cmd,
+            exit_code: exitCode,
+            stdout_preview: String(verifyRes.data?.stdout ?? "").slice(0, 600),
+            stderr_preview: String(verifyRes.data?.stderr ?? "").slice(0, 400),
+          },
+        ],
+        "Mock L1 execution verified.",
+        true
+      );
       this.phase = "Completed";
       this.emit("execution", "run_finished", {
         exit_code: 0,
         final_phase: "Completed",
+        delivery_verdict: this.deliveryReport?.verdict ?? "PASS",
         note: "Verified in sandboxed Web Worker",
       });
       return;
@@ -1948,10 +2062,24 @@ export class BrowserTrialBackend implements ThermalBackend {
 
     if (exitCode === 0) {
       this.escalation = undefined;
+      await this.runPostExecutionDeliveryAudit(
+        "L2",
+        [
+          {
+            command: cmd,
+            exit_code: exitCode,
+            stdout_preview: String(verifyRes.data?.stdout ?? "").slice(0, 600),
+            stderr_preview: String(verifyRes.data?.stderr ?? "").slice(0, 400),
+          },
+        ],
+        "Mock L2 elevated execution verified.",
+        true
+      );
       this.phase = "Completed";
       this.emit("execution", "run_finished", {
         exit_code: 0,
         final_phase: "Completed",
+        delivery_verdict: this.deliveryReport?.verdict ?? "PASS",
         resolved_by: "L2",
       });
     } else {
@@ -1987,6 +2115,7 @@ export class BrowserTrialBackend implements ThermalBackend {
 
     const tools = makeToolSchemas("Executing", activeTier);
     let lastVerifyExit = -1;
+    const verificationEvidence: VerificationCommandEvidence[] = [];
     const maxIters = Math.max(4, this.settings.permissions.max_iterations || 24);
 
     for (let iter = 0; iter < maxIters; iter++) {
@@ -2028,15 +2157,28 @@ export class BrowserTrialBackend implements ThermalBackend {
 
       if (res.tool_calls.length === 0) {
         if (lastVerifyExit === 0) {
+          await this.runPostExecutionDeliveryAudit(
+            activeTier,
+            verificationEvidence,
+            res.content || "",
+            false
+          );
           this.phase = "Completed";
           this.emit("execution", "run_finished", {
             exit_code: 0,
             final_phase: "Completed",
+            delivery_verdict: this.deliveryReport?.verdict ?? "PASS",
           });
           return;
         }
         const autoCheck = await this.executeBrowserCmd("Executing", acceptance);
         const code = Number(autoCheck.data?.exit_code ?? 1);
+        verificationEvidence.push({
+          command: acceptance,
+          exit_code: code,
+          stdout_preview: String(autoCheck.data?.stdout ?? "").slice(0, 600),
+          stderr_preview: String(autoCheck.data?.stderr ?? "").slice(0, 400),
+        });
         this.emit("execution", "verification_result", {
           command: acceptance,
           exit_code: code,
@@ -2045,8 +2187,18 @@ export class BrowserTrialBackend implements ThermalBackend {
           duration_ms: autoCheck.data?.duration_ms ?? 0,
         });
         if (code === 0) {
+          await this.runPostExecutionDeliveryAudit(
+            activeTier,
+            verificationEvidence,
+            res.content || "",
+            false
+          );
           this.phase = "Completed";
-          this.emit("execution", "run_finished", { exit_code: 0, final_phase: "Completed" });
+          this.emit("execution", "run_finished", {
+            exit_code: 0,
+            final_phase: "Completed",
+            delivery_verdict: this.deliveryReport?.verdict ?? "PASS",
+          });
           return;
         }
         messages.push({
@@ -2085,6 +2237,12 @@ export class BrowserTrialBackend implements ThermalBackend {
           if (toolOut.ok) {
             const code = Number(toolOut.data?.exit_code ?? 1);
             lastVerifyExit = code;
+            verificationEvidence.push({
+              command: String(args.command ?? ""),
+              exit_code: code,
+              stdout_preview: String(toolOut.data?.stdout ?? "").slice(0, 600),
+              stderr_preview: String(toolOut.data?.stderr ?? "").slice(0, 400),
+            });
             this.emit("execution", "verification_result", {
               command: args.command,
               exit_code: code,
@@ -2262,6 +2420,222 @@ export class BrowserTrialBackend implements ThermalBackend {
     return { ok: true, state: this.snapshotState() };
   }
 
+  async listTemplates(): Promise<TemplatesReply> {
+    await this.initPromise;
+    const templates = await this.templateStore.listAll();
+    return { ok: true, templates_dir: "indexeddb://thermal_templates_v1", templates };
+  }
+
+  async saveTemplate(payload: {
+    slug?: string;
+    title?: string;
+    description?: string;
+    track?: string;
+    params?: IntentTemplateParam[];
+    body?: string;
+    markdown?: string;
+  }): Promise<TemplatesReply> {
+    await this.initPromise;
+    try {
+      const saved = await this.templateStore.save(payload);
+      this.emit("intent", "template_saved", {
+        slug: saved.slug,
+        title: saved.title,
+        track: saved.track,
+      });
+      await this.persistCurrentSession();
+      const templates = await this.templateStore.listAll();
+      return {
+        ok: true,
+        templates_dir: "indexeddb://thermal_templates_v1",
+        template: saved,
+        templates,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async deleteTemplate(slug: string): Promise<TemplatesReply> {
+    await this.initPromise;
+    try {
+      await this.templateStore.remove(slug);
+      const templates = await this.templateStore.listAll();
+      return { ok: true, templates_dir: "indexeddb://thermal_templates_v1", templates };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async instantiateTemplate(
+    slug: string,
+    values: Record<string, string>
+  ): Promise<TemplateInstantiateReply> {
+    await this.initPromise;
+    if (this.busy) {
+      return { ok: false, error: "A run is currently in progress" };
+    }
+    const tmpl = await this.templateStore.get(slug);
+    if (!tmpl) {
+      return { ok: false, error: `Template not found: ${slug}` };
+    }
+    const rendered = renderTemplateBody(tmpl, values || {});
+    this.proposalMd = rendered;
+    await this.vfs.writeAndSync("proposal.md", rendered);
+    if (this.title === "New Session") {
+      this.title = deriveTitle(rendered);
+    }
+    this.statusMessage = `Proposal instantiated from template '${tmpl.title}'`;
+    this.emit("intent", "template_instantiated", {
+      slug: tmpl.slug,
+      title: tmpl.title,
+      values,
+      proposal_md: rendered,
+    });
+    await this.persistCurrentSession();
+    return { ok: true, slug: tmpl.slug, proposal_md: rendered, state: this.snapshotState() };
+  }
+
+  private async runPostExecutionDeliveryAudit(
+    tier: "L1" | "L2",
+    verificationCommands: VerificationCommandEvidence[],
+    executionSummary: string,
+    forceDeterministic: boolean
+  ): Promise<DeliveryReport> {
+    this.phase = "Verifying";
+    this.statusMessage = "Running Post-Execution Intent Verification…";
+
+    const changedFiles = this.vfs
+      .entries()
+      .filter((e) => e.modified && e.path !== "plan.md")
+      .map((e) => e.path);
+    const diffSummary = this.vfs.unifiedDiff();
+
+    let previewDiagnostics: PreviewDiagnostics | undefined;
+    const hasPhpFiles = this.vfs.entries().some((e) => e.path.toLowerCase().endsWith(".php"));
+    if (hasPhpFiles) {
+      const pv = this.phpPreview.getStatus();
+      const phpLintCmd = verificationCommands.find((c) => /^php\b/i.test(c.command.trim()));
+      previewDiagnostics = {
+        php_lint_ok: phpLintCmd ? phpLintCmd.exit_code === 0 : pv.phpErrorCount === 0,
+        http_status: pv.status || undefined,
+        php_errors: pv.phpErrorCount,
+        console_errors: pv.consoleErrorCount,
+        sql_count: pv.sqlCount,
+      };
+    }
+
+    const baseline = runPostExecutionDeterministicAudit(this.proposalMd, {
+      changedFiles,
+      diffSummary,
+      verificationCommands,
+      previewDiagnostics,
+      executionSummary,
+      tier,
+    });
+
+    let report: DeliveryReport = baseline;
+    const intentEp = resolveRoleEndpoint(this.settings, "intent");
+    const canCallLlm =
+      !forceDeterministic &&
+      !this.settings.mock_mode &&
+      (!this.isWebGpuEndpoint(intentEp) || this.webllm.getStatus().state === "ready") &&
+      (!this.isThermalQ4Endpoint(intentEp) || this.thermalQ4.getStatus().state === "ready");
+
+    if (canCallLlm) {
+      try {
+        const evidencePrompt = [
+          `=== proposal.md ===\n${this.proposalMd}`,
+          `=== Execution Tier ===\n${tier}`,
+          `=== Changed Files ===\n${changedFiles.length > 0 ? changedFiles.map((f) => `- ${f}`).join("\n") : "(none)"}`,
+          `=== Verification Commands ===\n${verificationCommands
+            .map((v) => `- \`${v.command}\` -> exit_code=${v.exit_code}${v.stdout_preview ? ` | stdout: ${v.stdout_preview.slice(0, 300)}` : ""}`)
+            .join("\n")}`,
+          previewDiagnostics
+            ? `=== Preview / Lint Diagnostics ===\n${JSON.stringify(previewDiagnostics)}`
+            : "",
+          diffSummary ? `=== Diff Summary ===\n${diffSummary.slice(0, 3200)}` : "",
+          executionSummary ? `=== Executor Summary ===\n${executionSummary.slice(0, 800)}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const llmRes = await this.callModel(
+          intentEp,
+          [
+            {
+              role: "system",
+              content:
+                "You are Thermal's Post-Execution Intent Auditor. Evaluate every goal, invariant/guarantee, and Non-Goal in proposal.md against the observed execution evidence bundle. Respond with STRICT JSON ONLY:\n" +
+                '{"verdict":"PASS"|"WARN"|"FAIL","summary":"...","checks":[{"guarantee":"...","status":"PASS"|"WARN"|"FAIL","evidence":"..."}],"residual_notes":["..."]}',
+            },
+            { role: "user", content: evidencePrompt },
+          ],
+          { maxTokens: 1024, temperature: 0, streamKind: "intent" }
+        );
+
+        if (llmRes.ok && llmRes.content.trim()) {
+          const raw = llmRes.content.trim();
+          const sIdx = raw.indexOf("{");
+          const eIdx = raw.lastIndexOf("}");
+          if (sIdx >= 0 && eIdx > sIdx) {
+            const parsed = JSON.parse(raw.slice(sIdx, eIdx + 1)) as Record<string, unknown>;
+            const normVerdict = (v: unknown): GuaranteeVerdict => {
+              const up = String(v ?? "").trim().toUpperCase();
+              return up === "FAIL" || up === "WARN" || up === "PASS" ? up : "WARN";
+            };
+            const parsedChecks: GuaranteeCheck[] = Array.isArray(parsed.checks)
+              ? (parsed.checks as Array<Record<string, unknown>>)
+                  .filter((c) => c && typeof c === "object")
+                  .map((c) => ({
+                    guarantee: String(c.guarantee ?? ""),
+                    status: normVerdict(c.status),
+                    evidence: String(c.evidence ?? ""),
+                  }))
+              : [];
+            const residual = Array.isArray(parsed.residual_notes)
+              ? parsed.residual_notes.map(String)
+              : [];
+
+            // Preserve any hard deterministic FAILs (e.g. Non-Goal or protected-path breach)
+            let finalVerdict = normVerdict(parsed.verdict);
+            for (const bc of baseline.checks) {
+              if (bc.status === "FAIL") {
+                parsedChecks.push(bc);
+                finalVerdict = "FAIL";
+              }
+            }
+
+            report = {
+              verdict: finalVerdict,
+              summary: String(parsed.summary ?? baseline.summary),
+              checks: parsedChecks.length > 0 ? parsedChecks : baseline.checks,
+              changed_files: [...changedFiles],
+              verification_commands: verificationCommands.map((v) => ({ ...v })),
+              preview_diagnostics: previewDiagnostics,
+              residual_notes: residual,
+              generated_at: new Date().toISOString(),
+              auditor: "llm",
+            };
+          } else {
+            report.residual_notes.push("Semantic LLM post-execution audit returned non-JSON; deterministic report used.");
+          }
+        }
+      } catch (err) {
+        report.residual_notes.push(
+          `Semantic LLM post-execution audit fell back to deterministic checks: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
+
+    this.deliveryReport = report;
+    this.emit("intent", "delivery_report", report as unknown as Record<string, unknown>);
+    await this.persistCurrentSession();
+    return report;
+  }
+
   async listSessions(): Promise<SessionsReply> {
     await this.initPromise;
     const all = await this.store.listAll();
@@ -2291,6 +2665,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.prefilter = undefined;
     this.intentAudit = undefined;
     this.escalation = undefined;
+    this.deliveryReport = undefined;
     this.events = [];
     this.seq = 0;
     this.statusMessage = "Ready";
@@ -2366,6 +2741,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.prefilter = undefined;
     this.intentAudit = undefined;
     this.escalation = undefined;
+    this.deliveryReport = undefined;
     this.events = [];
     this.seq = 0;
     await this.persistCurrentSession();

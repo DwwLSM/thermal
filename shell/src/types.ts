@@ -51,6 +51,76 @@ export interface EscalationReport {
   blocker: string;
 }
 
+export type GuaranteeVerdict = "PASS" | "WARN" | "FAIL";
+
+export interface GuaranteeCheck {
+  guarantee: string;
+  status: GuaranteeVerdict;
+  evidence: string;
+}
+
+export interface VerificationCommandEvidence {
+  command: string;
+  exit_code: number;
+  summary?: string;
+  stdout_preview?: string;
+  stderr_preview?: string;
+}
+
+export interface PreviewDiagnostics {
+  php_lint_ok?: boolean;
+  http_status?: number;
+  php_errors?: number;
+  console_errors?: number;
+  sql_count?: number;
+}
+
+export interface DeliveryReport {
+  verdict: GuaranteeVerdict;
+  summary: string;
+  checks: GuaranteeCheck[];
+  changed_files: string[];
+  verification_commands: VerificationCommandEvidence[];
+  preview_diagnostics?: PreviewDiagnostics;
+  residual_notes: string[];
+  generated_at: string;
+  auditor: "llm" | "deterministic";
+}
+
+export interface IntentTemplateParam {
+  name: string;
+  label?: string;
+  default_value?: string;
+  description?: string;
+}
+
+export interface IntentTemplate {
+  slug: string;
+  title: string;
+  description: string;
+  track: string;
+  params: IntentTemplateParam[];
+  body: string;
+  updated_at: string;
+  builtin?: boolean;
+}
+
+export interface TemplatesReply {
+  ok: boolean;
+  templates_dir?: string;
+  templates?: IntentTemplate[];
+  template?: IntentTemplate;
+  error?: string;
+}
+
+export interface TemplateInstantiateReply {
+  ok: boolean;
+  slug?: string;
+  proposal_md?: string;
+  state?: SessionState;
+  error?: string;
+}
+
 export interface WorkspaceInfo {
   path: string;
   exists: boolean;
@@ -272,6 +342,7 @@ export interface SessionState {
   prefilter?: PreFilterState;
   intent_audit?: IntentAuditState;
   escalation?: EscalationReport;
+  delivery_report?: DeliveryReport;
 }
 
 export interface ApiReply {
@@ -281,6 +352,7 @@ export interface ApiReply {
   reasoning?: string;
   streaming?: boolean;
   proposal_updated?: boolean;
+  template_saved?: string;
   state?: SessionState;
 }
 

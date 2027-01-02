@@ -240,6 +240,9 @@ nlohmann::json HarnessRunResult::to_json() const {
     if (escalation.has_value()) {
         j["escalation"] = escalation->to_json();
     }
+    if (delivery_report.has_value()) {
+        j["delivery_report"] = delivery_report->to_json();
+    }
     return j;
 }
 
@@ -514,9 +517,23 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
             auto verify_tok = StateMachine::begin_verifying(std::move(exec_l1_tok));
             const auto ver = run_acceptance_verification(TierKind::L1);
             if (ver.allowed && !ver.timed_out && ver.exit_code == 0) {
+                ExecutionEvidenceBundle bundle{};
+                bundle.changed_files = approved_plan.allowlist;
+                bundle.tier = "L1";
+                bundle.execution_summary = resp.content;
+                bundle.verification_commands.push_back(VerificationCommandEvidence{
+                    approved_plan.acceptance_command,
+                    ver.exit_code,
+                    ver.stdout_text.substr(0, 600),
+                    ver.stderr_text.substr(0, 400),
+                });
+                const auto report = auditor.audit_delivery(proposal_md, bundle);
+                log.append("intent", "delivery_report", verify_tok.kind(), TierKind::L1, report.to_json());
+                result.delivery_report = report;
+
                 auto done_tok = StateMachine::mark_completed(std::move(verify_tok));
                 log.append("execution", "run_finished", done_tok.kind(), TierKind::L1,
-                           {{"exit_code", 0}, {"summary", resp.content}});
+                           {{"exit_code", 0}, {"summary", resp.content}, {"delivery_verdict", report.verdict}});
                 result.final_phase = done_tok.kind();
                 result.exit_code = 0;
                 result.summary = "Completed cleanly on Tier L1 with acceptance exit_code=0";
@@ -648,9 +665,23 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
             auto verify_tok = StateMachine::begin_verifying(std::move(exec_l2_tok));
             const auto ver = run_acceptance_verification(TierKind::L2);
             if (ver.allowed && !ver.timed_out && ver.exit_code == 0) {
+                ExecutionEvidenceBundle bundle{};
+                bundle.changed_files = approved_plan.allowlist;
+                bundle.tier = "L2";
+                bundle.execution_summary = resp.content;
+                bundle.verification_commands.push_back(VerificationCommandEvidence{
+                    approved_plan.acceptance_command,
+                    ver.exit_code,
+                    ver.stdout_text.substr(0, 600),
+                    ver.stderr_text.substr(0, 400),
+                });
+                const auto report = auditor.audit_delivery(proposal_md, bundle);
+                log.append("intent", "delivery_report", verify_tok.kind(), TierKind::L2, report.to_json());
+                result.delivery_report = report;
+
                 auto done_tok = StateMachine::mark_completed(std::move(verify_tok));
                 log.append("execution", "run_finished", done_tok.kind(), TierKind::L2,
-                           {{"exit_code", 0}, {"summary", resp.content}});
+                           {{"exit_code", 0}, {"summary", resp.content}, {"delivery_verdict", report.verdict}});
                 result.final_phase = done_tok.kind();
                 result.exit_code = 0;
                 result.summary = "Completed cleanly after L2 elevation with acceptance exit_code=0";

@@ -44,6 +44,7 @@ struct HarnessRunResult final {
     std::filesystem::path jsonl_log_path;
     std::filesystem::path diff_artifact_path;
     std::optional<EscalationReport> escalation;
+    std::optional<DeliveryReport> delivery_report;
     RunTelemetry telemetry{};
     std::string summary;
 

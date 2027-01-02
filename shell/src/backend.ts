@@ -3,6 +3,7 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  IntentTemplateParam,
   LocalEngineStatus,
   PhpPreviewStatus,
   SandboxInfoReply,
@@ -10,6 +11,8 @@ import type {
   SessionLoadReply,
   SessionsReply,
   SessionState,
+  TemplateInstantiateReply,
+  TemplatesReply,
   WebGpuStatus,
   WorkspaceFileReply,
   WorkspaceGitReply,
@@ -46,6 +49,23 @@ export interface ThermalBackend {
   getWorkspaceFile(path: string): Promise<WorkspaceFileReply>;
   getWorkspaceGit(): Promise<WorkspaceGitReply>;
   saveDoc(doc: "proposal" | "plan", content: string): Promise<ApiReply>;
+
+  // Intent & Guarantee Template Factory API
+  listTemplates(): Promise<TemplatesReply>;
+  saveTemplate(payload: {
+    slug?: string;
+    title?: string;
+    description?: string;
+    track?: string;
+    params?: IntentTemplateParam[];
+    body?: string;
+    markdown?: string;
+  }): Promise<TemplatesReply>;
+  deleteTemplate(slug: string): Promise<TemplatesReply>;
+  instantiateTemplate(
+    slug: string,
+    values: Record<string, string>
+  ): Promise<TemplateInstantiateReply>;
 
   // Multi-session persistence API
   listSessions(): Promise<SessionsReply>;

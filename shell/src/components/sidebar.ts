@@ -109,6 +109,10 @@ export function renderSidebar(params: {
       <div class="sessions-list">${sessionItems}</div>
 
       <div class="sidebar-bottom">
+        <button type="button" class="sidebar-footer-btn" id="btn-open-templates" title="Intent & Guarantee Templates">
+          <span>📋</span>
+          <span>Templates</span>
+        </button>
         <button type="button" class="sidebar-footer-btn" id="btn-open-keys" title="Keys & Secret Vault">
           <span>🔑</span>
           <span>Keys</span>
