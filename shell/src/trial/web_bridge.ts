@@ -126,6 +126,22 @@ export class WebWorkbenchBackend implements ThermalBackend {
     return this.browserBackend.unloadWebGpuModel();
   }
 
+  getThermalQ4Status(): WebGpuStatus {
+    return this.browserBackend.getThermalQ4Status();
+  }
+
+  subscribeThermalQ4(cb: (status: WebGpuStatus) => void): () => void {
+    return this.browserBackend.subscribeThermalQ4(cb);
+  }
+
+  loadThermalQ4Model(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus> {
+    return this.browserBackend.loadThermalQ4Model(options);
+  }
+
+  unloadThermalQ4Model(): Promise<WebGpuStatus> {
+    return this.browserBackend.unloadThermalQ4Model();
+  }
+
   // Delegated ThermalBackend methods
   getState(): Promise<SessionState | null> {
     return this.active().getState();

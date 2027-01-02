@@ -80,6 +80,10 @@ export interface ThermalBackend {
   subscribeWebGpu?(cb: (status: WebGpuStatus) => void): () => void;
   loadWebGpuModel?(modelId?: string): Promise<WebGpuStatus>;
   unloadWebGpuModel?(): Promise<WebGpuStatus>;
+  getThermalQ4Status?(): WebGpuStatus;
+  subscribeThermalQ4?(cb: (status: WebGpuStatus) => void): () => void;
+  loadThermalQ4Model?(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus>;
+  unloadThermalQ4Model?(): Promise<WebGpuStatus>;
   getLocalEngineStatus?(): LocalEngineStatus;
   connectLocalEngine?(url: string): Promise<LocalEngineStatus>;
   disconnectLocalEngine?(): Promise<LocalEngineStatus>;

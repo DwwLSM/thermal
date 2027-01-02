@@ -166,6 +166,7 @@ export function renderSettingsModal(params: {
   saving: boolean;
   isTrial: boolean;
   webGpuStatus?: WebGpuStatus | null;
+  thermalQ4Status?: WebGpuStatus | null;
   localEngineStatus?: LocalEngineStatus | null;
   localEngineUrlDraft?: string;
   localEngineConnecting?: boolean;
@@ -181,6 +182,7 @@ export function renderSettingsModal(params: {
     saving,
     isTrial,
     webGpuStatus,
+    thermalQ4Status,
     localEngineStatus,
     localEngineUrlDraft,
     localEngineConnecting,
@@ -193,6 +195,7 @@ export function renderSettingsModal(params: {
     const providerPills = draft.providers
       .map((p) => {
         const isGpu = p.preset === "webgpu";
+        const isQ4 = p.preset === "thermal-q4";
         const dotCls = isGpu
           ? webGpuStatus?.state === "ready"
             ? "success"
@@ -201,6 +204,14 @@ export function renderSettingsModal(params: {
               : webGpuStatus?.supported
                 ? "warn"
                 : "error"
+          : isQ4
+            ? thermalQ4Status?.state === "ready"
+              ? "success"
+              : thermalQ4Status?.state === "loading"
+                ? "running"
+                : thermalQ4Status?.supported
+                  ? "warn"
+                  : "error"
           : p.has_api_key || p.preset === "ollama" || p.preset === "vllm"
             ? "success"
             : "";
@@ -232,8 +243,11 @@ export function renderSettingsModal(params: {
         : "Not set";
 
     const isWebGpuActive = activeProv?.preset === "webgpu";
+    const isThermalQ4Active = activeProv?.preset === "thermal-q4";
     const gpuPct = Math.round((webGpuStatus?.progress ?? 0) * 100);
     const gpuModelName = activeProv?.models[0] || "Qwen3.5-4B-q4f16_1-MLC";
+    const q4Pct = Math.round((thermalQ4Status?.progress ?? 0) * 100);
+    const q4ModelName = activeProv?.models[0] || "Qwen4-35B-A3B-Q4B";
 
     const providerCardHtml = !activeProv
       ? ""
@@ -300,6 +314,85 @@ export function renderSettingsModal(params: {
               </div>
             </div>
           </div>`
+        : isThermalQ4Active
+        ? `<div class="settings-card">
+            <div class="field-row-2">
+              <div class="field-group">
+                <label class="field-label">Engine</label>
+                <input class="field-input" id="prov-name" value="${escapeHtml(activeProv.name)}" readonly />
+              </div>
+              <div class="field-group">
+                <label class="field-label">Model ID</label>
+                <input class="field-input" id="prov-models" value="${escapeHtml(activeProv.models.join(", "))}" />
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Shard Base URL (CORS + HTTP-Range — Local Dev Server or Hugging Face Hub)</label>
+              <input class="field-input" id="prov-url" value="${escapeHtml(activeProv.base_url)}" placeholder="http://127.0.0.1:8791/packed-q4b" />
+            </div>
+
+            <div class="webgpu-box">
+              <div class="webgpu-box-head">
+                <span class="phase-dot ${
+                  thermalQ4Status?.state === "ready"
+                    ? "success"
+                    : thermalQ4Status?.state === "loading"
+                      ? "running"
+                      : thermalQ4Status?.supported
+                        ? "warn"
+                        : "error"
+                }"></span>
+                <strong>${
+                  thermalQ4Status?.state === "ready"
+                    ? "Thermal-Q4 Loaded & Ready (C++23/WASM + WebGPU)"
+                    : thermalQ4Status?.state === "loading"
+                      ? `Loading ${escapeHtml(q4ModelName)} (${q4Pct}%)`
+                      : thermalQ4Status?.supported
+                        ? "Thermal-Q4 · Ready to Load Qwen4-35B-A3B"
+                        : "WebGPU Unavailable"
+                }</strong>
+              </div>
+              <div class="webgpu-progress-text">${escapeHtml(
+                thermalQ4Status?.progressText ||
+                  "Set a CORS + HTTP-Range shard URL (manifest.q4m.json + .q4b/.q4n/.q4t) and click Load. Repeat boots skip SHA-256 re-hashing via OPFS metadata."
+              )}</div>
+              ${
+                thermalQ4Status?.state === "loading"
+                  ? `<div class="webgpu-progress-track"><div class="webgpu-progress-fill" style="width:${Math.max(3, q4Pct)}%"></div></div>`
+                  : ""
+              }
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+                ${
+                  thermalQ4Status?.state === "ready"
+                    ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-thermal-q4-unload">Unload from GPU</button>`
+                    : `<button type="button" class="btn btn-primary btn-sm" id="btn-thermal-q4-load" ${
+                        thermalQ4Status?.state === "loading" || thermalQ4Status?.supported === false
+                          ? "disabled"
+                          : ""
+                      }>${
+                        thermalQ4Status?.state === "loading"
+                          ? `Loading… ${q4Pct}%`
+                          : "Load Thermal-Q4 (Qwen4-35B-A3B WebGPU)"
+                      }</button>`
+                }
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-test-conn" ${testing ? "disabled" : ""}>
+                  ${testing ? "Checking…" : "Check Manifest"}
+                </button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-apply-all-roles">
+                  Use for All Roles
+                </button>
+              </div>
+              ${
+                testResult
+                  ? `<div class="test-result ${testResult.ok ? "ok" : "err"}" style="margin-top:8px">${
+                      testResult.ok
+                        ? `✓ ${escapeHtml(testResult.reply_preview || "Manifest reachable")}`
+                        : `✕ ${escapeHtml(testResult.error ?? "Manifest check failed")}`
+                    }</div>`
+                  : ""
+              }
+            </div>
+          </div>`
         : `<div class="settings-card">
               <div class="field-row-2">
                 <div class="field-group">
@@ -361,7 +454,7 @@ export function renderSettingsModal(params: {
                   </button>
                 </div>
                 ${
-                  draft.providers.length > 1 && activeProv.preset !== "webgpu"
+                  draft.providers.length > 1 && activeProv.preset !== "webgpu" && activeProv.preset !== "thermal-q4"
                     ? `<button type="button" class="btn btn-danger btn-sm" id="btn-remove-provider">Remove</button>`
                     : ""
                 }

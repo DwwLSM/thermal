@@ -7,6 +7,11 @@ import type {
   PermissionsConfig,
 } from "../types";
 import { WEBGPU_DEFAULT_MODEL, WEBGPU_PROVIDER_ID } from "./webllm_engine";
+import {
+  THERMAL_Q4_DEFAULT_BASE_URL,
+  THERMAL_Q4_DEFAULT_MODEL,
+  THERMAL_Q4_PROVIDER_ID,
+} from "./thermal_q4_engine";
 
 export interface StoredEndpoint {
   provider_id: string;
@@ -100,10 +105,29 @@ export function createBuiltInWebGpuProvider(): StoredProviderProfile {
   };
 }
 
+export function createBuiltInThermalQ4Provider(): StoredProviderProfile {
+  return {
+    id: THERMAL_Q4_PROVIDER_ID,
+    name: "Thermal-Q4 (Qwen4-35B)",
+    preset: "thermal-q4",
+    base_url: THERMAL_Q4_DEFAULT_BASE_URL,
+    api_key_env: "On-device WebGPU · C++23/WASM (No API key required)",
+    api_key: "",
+    models: [THERMAL_Q4_DEFAULT_MODEL],
+    timeout_ms: 300000,
+    compat: {
+      supports_developer_role: false,
+      max_tokens_field: "max_tokens",
+      thinking_format: "think_tags",
+    },
+  };
+}
+
 export function defaultTrialSettings(): BrowserTrialSettings {
   return {
     providers: [
       createBuiltInWebGpuProvider(),
+      createBuiltInThermalQ4Provider(),
       {
         id: "openrouter",
         name: "OpenRouter",
@@ -212,7 +236,10 @@ export function loadTrialSettings(): BrowserTrialSettings {
         }))
       : [...fallback.providers];
 
-    // Guarantee built-in Browser WebGPU provider is always available at index 0
+    // Guarantee built-in Browser WebGPU & Thermal-Q4 providers are always available
+    if (!loadedProviders.some((p) => p.id === THERMAL_Q4_PROVIDER_ID)) {
+      loadedProviders.unshift(createBuiltInThermalQ4Provider());
+    }
     if (!loadedProviders.some((p) => p.id === WEBGPU_PROVIDER_ID)) {
       loadedProviders.unshift(createBuiltInWebGpuProvider());
     }
@@ -301,7 +328,11 @@ export function toMaskedUserConfig(
   recent: string[]
 ): MaskedUserConfig {
   const maskEp = (ep: StoredEndpoint): MaskedEndpointConfig => {
-    const isWebGpu = ep.provider_id === WEBGPU_PROVIDER_ID || ep.preset === "webgpu";
+    const isWebGpu =
+      ep.provider_id === WEBGPU_PROVIDER_ID ||
+      ep.preset === "webgpu" ||
+      ep.provider_id === THERMAL_Q4_PROVIDER_ID ||
+      ep.preset === "thermal-q4";
     const hasKey = isWebGpu || ep.api_key.trim().length > 0;
     return {
       base_url: ep.base_url,
@@ -316,7 +347,11 @@ export function toMaskedUserConfig(
   };
 
   const maskedProviders: MaskedProviderProfile[] = s.providers.map((p) => {
-    const isWebGpu = p.id === WEBGPU_PROVIDER_ID || p.preset === "webgpu";
+    const isWebGpu =
+      p.id === WEBGPU_PROVIDER_ID ||
+      p.preset === "webgpu" ||
+      p.id === THERMAL_Q4_PROVIDER_ID ||
+      p.preset === "thermal-q4";
     const hasKey = isWebGpu || p.api_key.trim().length > 0;
     return {
       id: p.id,

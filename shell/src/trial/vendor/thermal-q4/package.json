@@ -1,0 +1,16 @@
+{
+  "name": "@upwardops/thermal-q4",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./chat_template": "./chat_template.mjs",
+    "./wasm_loader": "./wasm_loader.mjs"
+  },
+  "sideEffects": false
+}

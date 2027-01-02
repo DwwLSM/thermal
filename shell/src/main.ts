@@ -54,8 +54,9 @@ class ThermalWorkbenchApp {
   private events: EventRecord[] = [];
   private connected = false;
 
-  // Online web build state (WebGPU & Local Engine Bridge)
+  // Online web build state (WebGPU, Thermal-Q4 & Local Engine Bridge)
   private webGpuStatus: WebGpuStatus | null = null;
+  private thermalQ4Status: WebGpuStatus | null = null;
   private localEngineStatus: LocalEngineStatus | null = null;
   private localEngineUrlDraft = "http://127.0.0.1:7788";
   private localEngineConnecting = false;
@@ -157,6 +158,17 @@ class ThermalWorkbenchApp {
           }
         });
       }
+      if (this.api.subscribeThermalQ4) {
+        this.api.subscribeThermalQ4((st) => {
+          const prevState = this.thermalQ4Status?.state;
+          this.thermalQ4Status = st;
+          const now = performance.now();
+          if (prevState !== st.state || st.state !== "loading" || now - this.lastGpuRenderMs > 120) {
+            this.lastGpuRenderMs = now;
+            this.render();
+          }
+        });
+      }
       await this.reloadAllFromBackend();
     } catch (err) {
       this.showToast(`Failed to connect to backend: ${String(err)}`, true);
@@ -221,6 +233,29 @@ class ThermalWorkbenchApp {
     if (!this.api?.unloadWebGpuModel) return;
     this.webGpuStatus = await this.api.unloadWebGpuModel();
     this.showToast("Unloaded WebGPU model from GPU memory.");
+    this.render();
+  }
+
+  private async triggerLoadThermalQ4(): Promise<void> {
+    if (!this.api?.loadThermalQ4Model) return;
+    const prov = this.settingsDraft?.providers.find((p) => p.preset === "thermal-q4");
+    const baseUrl = prov?.base_url || "http://127.0.0.1:8791/packed-q4b";
+    const modelId = prov?.models[0] || this.thermalQ4Status?.modelId || "Qwen4-35B-A3B-Q4B";
+    this.showToast(`Loading Thermal-Q4 (${modelId}) on WebGPU…`);
+    const st = await this.api.loadThermalQ4Model({ baseUrl, modelId });
+    this.thermalQ4Status = st;
+    if (st.state === "ready") {
+      this.showToast(`Thermal-Q4 (${st.modelId}) ready on WebGPU!`);
+    } else if (st.error) {
+      this.showToast(st.error, true);
+    }
+    this.render();
+  }
+
+  private async triggerUnloadThermalQ4(): Promise<void> {
+    if (!this.api?.unloadThermalQ4Model) return;
+    this.thermalQ4Status = await this.api.unloadThermalQ4Model();
+    this.showToast("Unloaded Thermal-Q4 from GPU memory.");
     this.render();
   }
 
@@ -896,7 +931,12 @@ class ThermalWorkbenchApp {
       popoverIndex: this.popoverIndex,
       connected: this.connected,
       isTrial: isTrialMode,
-      webGpuStatus: this.webGpuStatus,
+      webGpuStatus:
+        this.config?.intent_provider_id === "thermal-q4-webgpu" ||
+        this.thermalQ4Status?.state === "ready" ||
+        this.thermalQ4Status?.state === "loading"
+          ? this.thermalQ4Status
+          : this.webGpuStatus,
       localEngineStatus: this.localEngineStatus,
     });
 
@@ -920,6 +960,7 @@ class ThermalWorkbenchApp {
             saving: this.settingsSaving,
             isTrial: isTrialMode,
             webGpuStatus: this.webGpuStatus,
+            thermalQ4Status: this.thermalQ4Status,
             localEngineStatus: this.localEngineStatus,
             localEngineUrlDraft: this.localEngineUrlDraft,
             localEngineConnecting: this.localEngineConnecting,
@@ -1383,6 +1424,13 @@ class ThermalWorkbenchApp {
     });
     this.root.querySelector("#btn-webgpu-unload")?.addEventListener("click", () => {
       void this.triggerUnloadWebGpu();
+    });
+    this.root.querySelector("#btn-thermal-q4-load")?.addEventListener("click", () => {
+      this.syncSettingsInputsIntoDraft();
+      void this.triggerLoadThermalQ4();
+    });
+    this.root.querySelector("#btn-thermal-q4-unload")?.addEventListener("click", () => {
+      void this.triggerUnloadThermalQ4();
     });
     this.root.querySelector("#btn-local-connect")?.addEventListener("click", () => {
       void this.handleConnectLocalEngine();

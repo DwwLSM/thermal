@@ -32,6 +32,7 @@ import {
   callBrowserOpenAi,
   ChatCompletionResult,
   ChatMessageParam,
+  createBuiltInThermalQ4Provider,
   createBuiltInWebGpuProvider,
   loadTrialSettings,
   resolveRoleEndpoint,
@@ -52,6 +53,12 @@ import {
   WEBGPU_PROVIDER_ID,
   WebLlmBrowserEngine,
 } from "./webllm_engine";
+import {
+  THERMAL_Q4_DEFAULT_BASE_URL,
+  THERMAL_Q4_DEFAULT_MODEL,
+  THERMAL_Q4_PROVIDER_ID,
+  ThermalQ4BrowserEngine,
+} from "./thermal_q4_engine";
 import { buildZipBlob } from "./zip";
 
 const L1_SYSTEM_PROMPT = [
@@ -290,6 +297,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private readonly runtime: BrowserToolRuntime;
   private readonly store: BrowserSessionStore;
   private readonly webllm: WebLlmBrowserEngine;
+  private readonly thermalQ4: ThermalQ4BrowserEngine;
   private recentWorkspaces: string[];
   private initPromise: Promise<void>;
   private activeAbort: AbortController | null = null;
@@ -322,6 +330,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
     this.store = new BrowserSessionStore();
     this.webllm = new WebLlmBrowserEngine();
+    this.thermalQ4 = new ThermalQ4BrowserEngine();
     this.recentWorkspaces = ["vfs://starter-calc"];
     this.tier = this.settings.planner_tier;
     this.initPromise = this.hydrateSessions();
@@ -407,6 +416,29 @@ export class BrowserTrialBackend implements ThermalBackend {
 
   async unloadWebGpuModel(): Promise<WebGpuStatus> {
     return this.webllm.unloadModel();
+  }
+
+  getThermalQ4Status(): WebGpuStatus {
+    return this.thermalQ4.getStatus();
+  }
+
+  subscribeThermalQ4(cb: (status: WebGpuStatus) => void): () => void {
+    return this.thermalQ4.subscribe(cb);
+  }
+
+  async loadThermalQ4Model(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus> {
+    const prov = this.settings.providers.find((p) => p.id === THERMAL_Q4_PROVIDER_ID);
+    const baseUrl = options?.baseUrl?.trim() || prov?.base_url || THERMAL_Q4_DEFAULT_BASE_URL;
+    const modelId = options?.modelId?.trim() || prov?.models[0] || THERMAL_Q4_DEFAULT_MODEL;
+    if (prov && options?.baseUrl?.trim() && prov.base_url !== baseUrl) {
+      prov.base_url = baseUrl;
+      saveTrialSettings(this.settings);
+    }
+    return this.thermalQ4.loadModel({ baseUrl, modelId });
+  }
+
+  async unloadThermalQ4Model(): Promise<WebGpuStatus> {
+    return this.thermalQ4.unloadModel();
   }
 
   getLocalEngineUrl(): string {
@@ -587,6 +619,10 @@ export class BrowserTrialBackend implements ThermalBackend {
     return ep.provider_id === WEBGPU_PROVIDER_ID || ep.preset === "webgpu" || ep.base_url === "webgpu://local";
   }
 
+  private isThermalQ4Endpoint(ep: StoredEndpoint): boolean {
+    return ep.provider_id === THERMAL_Q4_PROVIDER_ID || ep.preset === "thermal-q4";
+  }
+
   private async callModel(
     ep: StoredEndpoint,
     messages: ChatMessageParam[],
@@ -622,6 +658,22 @@ export class BrowserTrialBackend implements ThermalBackend {
         onTextDelta,
         onReasoningDelta,
       });
+    }
+
+    if (this.isThermalQ4Endpoint(ep)) {
+      this.activeAbort = new AbortController();
+      try {
+        return await this.thermalQ4.streamChatCompletion(ep.model || THERMAL_Q4_DEFAULT_MODEL, messages, {
+          tools: options.tools,
+          maxTokens: options.maxTokens,
+          temperature: options.temperature,
+          signal: this.activeAbort.signal,
+          onTextDelta,
+          onReasoningDelta,
+        });
+      } finally {
+        this.activeAbort = null;
+      }
     }
 
     this.activeAbort = new AbortController();
@@ -684,6 +736,9 @@ export class BrowserTrialBackend implements ThermalBackend {
           },
         });
       }
+      if (!nextProviders.some((p) => p.id === THERMAL_Q4_PROVIDER_ID)) {
+        nextProviders.unshift(createBuiltInThermalQ4Provider());
+      }
       if (!nextProviders.some((p) => p.id === WEBGPU_PROVIDER_ID)) {
         nextProviders.unshift(createBuiltInWebGpuProvider());
       }
@@ -745,6 +800,62 @@ export class BrowserTrialBackend implements ThermalBackend {
   async testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
     await this.initPromise;
     const targetId = typeof payload.provider_id === "string" ? payload.provider_id : "";
+
+    // Check if testing built-in Thermal-Q4 (Qwen4-35B-A3B) provider
+    if (targetId === THERMAL_Q4_PROVIDER_ID) {
+      const prov = this.settings.providers.find((p) => p.id === THERMAL_Q4_PROVIDER_ID);
+      const baseUrl =
+        (typeof payload.base_url === "string" && payload.base_url.trim()) ||
+        prov?.base_url ||
+        THERMAL_Q4_DEFAULT_BASE_URL;
+      const st = await this.thermalQ4.probeSupport(
+        typeof payload.model === "string" && payload.model.trim()
+          ? payload.model.trim()
+          : THERMAL_Q4_DEFAULT_MODEL
+      );
+      if (!st.supported) {
+        return {
+          ok: false,
+          http_status: 0,
+          latency_ms: 0,
+          model: st.modelId,
+          base_url: baseUrl,
+          error: st.progressText,
+        };
+      }
+      const t0 = performance.now();
+      try {
+        const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/manifest.q4m.json`);
+        if (!res.ok) {
+          return {
+            ok: false,
+            http_status: res.status,
+            latency_ms: Math.round(performance.now() - t0),
+            model: st.modelId,
+            base_url: baseUrl,
+            error: `HTTP ${res.status} fetching manifest.q4m.json from ${baseUrl}`,
+          };
+        }
+        const m = (await res.json()) as { shards?: unknown[] };
+        return {
+          ok: true,
+          http_status: 200,
+          latency_ms: Math.round(performance.now() - t0),
+          model: st.modelId,
+          base_url: baseUrl,
+          reply_preview: `Manifest OK (${Array.isArray(m.shards) ? m.shards.length : 0} shards) · ${st.progressText}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          http_status: 0,
+          latency_ms: Math.round(performance.now() - t0),
+          model: st.modelId,
+          base_url: baseUrl,
+          error: `Could not fetch manifest.q4m.json from ${baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
 
     // Check if testing built-in Browser WebGPU provider
     if (targetId === WEBGPU_PROVIDER_ID) {
@@ -953,6 +1064,14 @@ export class BrowserTrialBackend implements ThermalBackend {
         state: this.snapshotState(),
       };
     }
+    if (this.isThermalQ4Endpoint(ep) && this.thermalQ4.getStatus().state !== "ready") {
+      this.intentMessages.pop();
+      return {
+        ok: false,
+        error: `Load Thermal-Q4 (${ep.model}) first in Settings → Models → Thermal-Q4 (Qwen4-35B), or select another provider.`,
+        state: this.snapshotState(),
+      };
+    }
 
     this.busy = true;
     this.stopFlag = false;
@@ -1056,6 +1175,13 @@ export class BrowserTrialBackend implements ThermalBackend {
       return {
         ok: false,
         error: `Load ${plannerEp.model} (WebGPU) first, or assign an external API provider in Settings.`,
+        state: this.snapshotState(),
+      };
+    }
+    if (!useMock && this.isThermalQ4Endpoint(plannerEp) && this.thermalQ4.getStatus().state !== "ready") {
+      return {
+        ok: false,
+        error: `Load Thermal-Q4 (${plannerEp.model}) first in Settings → Models → Thermal-Q4 (Qwen4-35B), or select another provider.`,
         state: this.snapshotState(),
       };
     }
@@ -2017,6 +2143,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.stopFlag = true;
     this.activeAbort?.abort();
     this.webllm.interrupt();
+    this.thermalQ4.interrupt();
     this.busy = false;
     this.statusMessage = "Stopped";
     await this.persistCurrentSession();
