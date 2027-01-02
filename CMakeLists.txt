@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(thermal VERSION 0.2.0 LANGUAGES CXX)
+project(thermal VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,7 +57,7 @@ if(WIN32)
         WIN32_LEAN_AND_MEAN
         _WIN32_WINNT=0x0A00
     )
-    target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32 shell32 ole32 uuid)
+    target_link_libraries(thermal_httplib INTERFACE ws2_32 crypt32 advapi32 shell32 ole32 uuid)
 elseif(APPLE)
     target_compile_definitions(thermal_httplib INTERFACE CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN)
     target_link_libraries(thermal_httplib INTERFACE "-framework CoreFoundation" "-framework Security")
@@ -99,6 +99,7 @@ add_library(thermal_core STATIC
     core/src/openai_client.cpp
     core/src/prefilter.cpp
     core/src/sandbox.cpp
+    core/src/secret_vault.cpp
     core/src/tools.cpp
     core/src/user_settings.cpp
 )
@@ -181,4 +182,12 @@ if(BUILD_TESTING)
     add_executable(test_user_settings tests/test_user_settings.cpp)
     target_link_libraries(test_user_settings PRIVATE thermal_core thermal_warnings thermal_test_opts)
     add_test(NAME user_settings COMMAND test_user_settings)
+
+    add_executable(test_sandbox_security tests/test_sandbox_security.cpp)
+    target_link_libraries(test_sandbox_security PRIVATE thermal_core thermal_warnings thermal_test_opts)
+    add_test(NAME sandbox_security COMMAND test_sandbox_security)
+
+    add_executable(test_secret_vault tests/test_secret_vault.cpp)
+    target_link_libraries(test_secret_vault PRIVATE thermal_core thermal_warnings thermal_test_opts)
+    add_test(NAME secret_vault COMMAND test_secret_vault)
 endif()

@@ -141,6 +141,11 @@ JsonlEventLog::JsonlEventLog(std::filesystem::path file_path, std::string run_id
     }
 }
 
+void JsonlEventLog::set_redactor(std::shared_ptr<SecretRedactor> redactor) {
+    std::lock_guard<std::mutex> lock(mu_);
+    redactor_ = std::move(redactor);
+}
+
 EventRecord JsonlEventLog::append(
     const std::string& stream,
     const std::string& type,
@@ -148,6 +153,10 @@ EventRecord JsonlEventLog::append(
     std::optional<TierKind> tier,
     nlohmann::json payload) {
     std::lock_guard<std::mutex> lock(mu_);
+
+    if (redactor_ && !redactor_->empty()) {
+        redactor_->redact_json(payload);
+    }
 
     EventRecord rec{};
     rec.seq = next_seq_++;

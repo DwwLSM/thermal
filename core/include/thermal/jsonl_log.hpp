@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "thermal/phase.hpp"
+#include "thermal/secret_vault.hpp"
 #include "thermal/tier.hpp"
 
 namespace thermal {
@@ -51,6 +53,8 @@ class JsonlEventLog final {
 public:
     JsonlEventLog(std::filesystem::path file_path, std::string run_id);
 
+    void set_redactor(std::shared_ptr<SecretRedactor> redactor);
+
     EventRecord append(
         const std::string& stream,
         const std::string& type,
@@ -67,6 +71,7 @@ private:
     std::filesystem::path file_path_;
     std::string run_id_;
     std::uint64_t next_seq_{1};
+    std::shared_ptr<SecretRedactor> redactor_;
     std::mutex mu_;
 };
 

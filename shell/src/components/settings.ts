@@ -1,10 +1,12 @@
 import { escapeHtml } from "../markdown";
 import type {
   ConfigTestReply,
+  ExecutionMode,
   LocalEngineStatus,
   MaskedProviderProfile,
   MaskedUserConfig,
   PermissionsConfig,
+  SandboxInfoReply,
   WebGpuStatus,
   WorkspaceInfo,
 } from "../types";
@@ -146,6 +148,11 @@ export function buildSettingsDraft(cfg: MaskedUserConfig): SettingsDraft {
       executing_allowlist: [...(cfg.permissions?.executing_allowlist ?? [
         "cmake", "ctest", "ninja", "git status", "git diff", "git log", "pnpm", "npm", "node", "python",
       ])],
+      deny_patterns: [...(cfg.permissions?.deny_patterns ?? [])],
+      ask_patterns: [...(cfg.permissions?.ask_patterns ?? [])],
+      execution_mode: (cfg.permissions?.execution_mode ?? "workspace-write") as ExecutionMode,
+      strict_mode: Boolean(cfg.permissions?.strict_mode),
+      allow_network: Boolean(cfg.permissions?.allow_network),
       max_iterations: cfg.permissions?.max_iterations ?? 24,
       max_plan_rejections: cfg.permissions?.max_plan_rejections ?? 3,
       auto_rollback: cfg.permissions?.auto_rollback ?? true,
@@ -170,6 +177,7 @@ export function renderSettingsModal(params: {
   localEngineStatus?: LocalEngineStatus | null;
   localEngineUrlDraft?: string;
   localEngineConnecting?: boolean;
+  sandboxInfo?: SandboxInfoReply | null;
 }): string {
   if (!params.open) return "";
   const {
@@ -186,6 +194,7 @@ export function renderSettingsModal(params: {
     localEngineStatus,
     localEngineUrlDraft,
     localEngineConnecting,
+    sandboxInfo,
   } = params;
   const activeProv =
     draft.providers.find((p) => p.id === draft.selectedProviderId) ?? draft.providers[0];
@@ -520,17 +529,90 @@ export function renderSettingsModal(params: {
       </div>
     `;
   } else if (tab === "permissions") {
+    const caps = sandboxInfo?.capabilities ?? config?.sandbox;
+    const execMode = draft.permissions.execution_mode ?? "workspace-write";
     const chips = draft.permissions.executing_allowlist
       .map(
         (cmd, idx) =>
           `<span class="allow-chip"><span>${escapeHtml(cmd)}</span><button type="button" data-remove-allow="${idx}">×</button></span>`
       )
       .join("");
+    const denyChips = (draft.permissions.deny_patterns ?? [])
+      .map(
+        (cmd, idx) =>
+          `<span class="allow-chip deny"><span>${escapeHtml(cmd)}</span><button type="button" data-remove-deny="${idx}">×</button></span>`
+      )
+      .join("");
+    const askChips = (draft.permissions.ask_patterns ?? [])
+      .map(
+        (cmd, idx) =>
+          `<span class="allow-chip ask"><span>${escapeHtml(cmd)}</span><button type="button" data-remove-ask="${idx}">×</button></span>`
+      )
+      .join("");
 
     bodyHtml = `
       <div class="settings-card">
+        <div class="section-label">OS Sandbox &amp; Execution Policy (Deny &gt; Ask &gt; Allow)</div>
+        ${
+          caps
+            ? `<div class="sandbox-cap-box">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <span class="sandbox-pill ${escapeHtml(caps.level)}">
+                    <span class="phase-dot ${caps.level === "full" ? "success" : caps.level === "partial" ? "warn" : "error"}"></span>
+                    OS Isolation: ${escapeHtml(caps.level.toUpperCase())} · ${escapeHtml(caps.backend)}
+                  </span>
+                  <span style="font-size:11.5px;color:var(--text-muted)">
+                    Tree-kill: ${caps.process_tree_kill ? "✓" : "✕"} · Env scrub: ${caps.env_scrubbing ? "✓" : "✕"} · Net: ${caps.network_isolated ? "✓" : "✕"} · FS: ${caps.filesystem_confined ? "✓" : "✕"}
+                  </span>
+                </div>
+                <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(caps.detail)}</div>
+              </div>`
+            : ""
+        }
+        <div class="field-group">
+          <label class="field-label">Execution Mode</label>
+          <select class="field-select" id="perm-exec-mode">
+            <option value="read-only" ${execMode === "read-only" ? "selected" : ""}>read-only — Workspace reads only; no file writes or mutating commands</option>
+            <option value="workspace-write" ${execMode === "workspace-write" ? "selected" : ""}>workspace-write (Default) — Writes confined to workspace; network denied unless approved</option>
+            <option value="danger-full-access" ${execMode === "danger-full-access" ? "selected" : ""}>danger-full-access — Explicit opt-in only</option>
+          </select>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="perm-strict-mode" ${draft.permissions.strict_mode ? "checked" : ""} />
+          <span><strong>Strict Mode</strong> — Hard-block command execution if OS-level sandbox is unavailable (<code>none</code>)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+          <input type="checkbox" id="perm-allow-network" ${draft.permissions.allow_network ? "checked" : ""} />
+          <span>Allow network commands (<code>curl</code>, <code>git push</code>, etc.) in <code>workspace-write</code> mode</span>
+        </label>
+        <div style="font-size:11.5px;color:var(--text-muted)">Anti-self-escalation guards always block writes to <code>.git/hooks</code>, <code>.git/*</code>, <code>.thermal/*</code>, and host config/secret stores.</div>
+      </div>
+
+      <div class="settings-card">
+        <div class="section-label">Explicit Deny &amp; Ask Rules (Higher Precedence than Allow)</div>
+        <div class="field-row-2">
+          <div class="field-group">
+            <label class="field-label">Deny Prefixes (Always Block)</label>
+            <div class="allowlist-chips">${denyChips || `<span style="font-size:11.5px;color:var(--text-muted)">None</span>`}</div>
+            <div style="display:flex;gap:6px">
+              <input class="field-input" id="new-deny-cmd" placeholder="e.g. rm, git push --force…" />
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-add-deny">Add</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Ask Prefixes (Fail-Closed Headless)</label>
+            <div class="allowlist-chips">${askChips || `<span style="font-size:11.5px;color:var(--text-muted)">None</span>`}</div>
+            <div style="display:flex;gap:6px">
+              <input class="field-input" id="new-ask-cmd" placeholder="e.g. npm publish, git push…" />
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-add-ask">Add</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-card">
         <div class="section-label">Command Allowlist (Executing Phase)</div>
-        <div class="workflow-desc">Only commands matching these prefixes may run via <code>run_cmd</code>. Shell chaining (<code>; | &amp; &gt;</code>) is physically blocked by <code>thermal-core</code>.</div>
+        <div class="workflow-desc">Only commands matching these prefixes may run via <code>run_cmd</code>. Direct <code>argv</code> spawn blocks shell chaining and Windows <code>%VAR%</code>/<code>^</code> bypasses.</div>
         <div class="allowlist-chips">${chips}</div>
         <div style="display:flex;gap:8px">
           <input class="field-input" id="new-allow-cmd" placeholder="Add allowed command prefix (e.g. cargo test, pytest)…" />

@@ -2,12 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <regex>
 #include <sstream>
 
 #include <openssl/evp.h>
+
+#include "thermal/user_settings.hpp"
 
 namespace thermal {
 
@@ -59,6 +63,26 @@ bool is_plan_file(const std::string& rel) {
     return rel == "plan.md";
 }
 
+std::string lower_ascii(std::string_view sv) {
+    std::string out(sv);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+bool is_path_within(const std::filesystem::path& child, const std::filesystem::path& parent) {
+    if (child.empty() || parent.empty()) return false;
+    std::error_code ec;
+    const auto c = std::filesystem::weakly_canonical(child, ec);
+    const auto p = std::filesystem::weakly_canonical(parent, ec);
+    const std::string cs = lower_ascii((ec ? child : c).generic_string());
+    std::string ps = lower_ascii((ec ? parent : p).generic_string());
+    while (ps.size() > 1 && ps.back() == '/') ps.pop_back();
+    if (cs == ps) return true;
+    return cs.size() > ps.size() && cs.compare(0, ps.size(), ps) == 0 && cs[ps.size()] == '/';
+}
+
 std::regex glob_to_regex(const std::string& pattern) {
     std::string rx = "^";
     for (std::size_t i = 0; i < pattern.size(); ++i) {
@@ -90,6 +114,46 @@ std::regex glob_to_regex(const std::string& pattern) {
 }
 
 }  // namespace
+
+bool is_anti_self_escalation_path(
+    const std::string& norm_rel,
+    const std::filesystem::path& abs_path) {
+    const std::string lower = lower_ascii(norm_rel);
+
+    // Block all .git internals (especially .git/hooks, .git/config) and .thermal internals.
+    if (lower == ".git" || lower.rfind(".git/", 0) == 0 ||
+        lower.find("/.git/") != std::string::npos ||
+        lower == ".thermal" || lower.rfind(".thermal/", 0) == 0 ||
+        lower.find("/.thermal/") != std::string::npos) {
+        return true;
+    }
+
+    if (!abs_path.empty()) {
+        // Block writes into host Thermal config or secret vault directories.
+        const auto cfg_dir = UserSettings::default_config_path().parent_path();
+        const auto vault_dir = SecretVault::default_vault_dir();
+        if (is_path_within(abs_path, cfg_dir) || is_path_within(abs_path, vault_dir)) {
+            return true;
+        }
+
+        // Block writes into standard host credential directories (~/.thermal, ~/.ssh, ~/.aws, ~/.gnupg).
+        const char* home_raw = std::getenv("HOME");
+        if (!home_raw || !*home_raw) {
+            home_raw = std::getenv("USERPROFILE");
+        }
+        if (home_raw && *home_raw) {
+            const std::filesystem::path home(home_raw);
+            if (is_path_within(abs_path, home / ".thermal") ||
+                is_path_within(abs_path, home / ".ssh") ||
+                is_path_within(abs_path, home / ".aws") ||
+                is_path_within(abs_path, home / ".gnupg")) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
 
 std::string sha256_hex(std::string_view data) {
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
@@ -172,11 +236,21 @@ AtomicToolRuntime::AtomicToolRuntime(
       command_policy_(std::move(command_policy)),
       command_runner_(command_runner) {}
 
+void AtomicToolRuntime::set_secret_context(
+    std::vector<std::pair<std::string, std::string>> authorized_env,
+    std::shared_ptr<SecretRedactor> redactor) {
+    authorized_env_ = std::move(authorized_env);
+    redactor_ = std::move(redactor);
+}
+
 void AtomicToolRuntime::set_approved_allowlist(const std::vector<std::string>& allowlist) {
     approved_allowlist_.clear();
     for (const auto& entry : allowlist) {
-        if (auto norm = normalize_workspace_path(entry)) {
-            approved_allowlist_.insert(*norm);
+        std::filesystem::path abs_path;
+        if (auto norm = normalize_workspace_path(entry, &abs_path)) {
+            if (!is_anti_self_escalation_path(*norm, abs_path)) {
+                approved_allowlist_.insert(*norm);
+            }
         }
     }
 }
@@ -517,19 +591,38 @@ ToolResult AtomicToolRuntime::run_cmd_impl(
         args.value("timeout_ms", command_policy_.default_timeout_ms));
     req.max_output_bytes = command_policy_.max_output_bytes;
     req.read_only_phase = read_only;
+    req.scrub_env = true;
+    req.extra_env = authorized_env_;
+    req.cancel_flag = cancel_flag_;
+
+    SandboxPolicy pol{};
+    pol.mode = read_only ? ExecutionMode::ReadOnly : command_policy_.execution_mode;
+    pol.strict_mode = command_policy_.strict_mode;
+    pol.allow_network = command_policy_.allow_network;
+    pol.deny_patterns = command_policy_.deny_patterns;
+    pol.ask_patterns = command_policy_.ask_patterns;
+    pol.allow_patterns = allowlist;
+    req.policy_override = pol;
 
     const auto res = command_runner_.run(req, allowlist);
+    auto redact = [&](const std::string& s) -> std::string {
+        return (redactor_ && !redactor_->empty()) ? redactor_->redact_string(s) : s;
+    };
+
     if (!res.allowed) {
-        return ToolResult::failure(res.rejection_reason);
+        return ToolResult::failure(redact(res.rejection_reason));
     }
 
     return ToolResult::success(nlohmann::json{
-        {"command", req.command},
+        {"command", redact(req.command)},
         {"exit_code", res.exit_code},
         {"timed_out", res.timed_out},
+        {"cancelled", res.cancelled},
         {"output_truncated", res.output_truncated},
-        {"stdout", res.stdout_text},
-        {"stderr", res.stderr_text},
+        {"isolation_level", std::string(to_string(res.isolation_level))},
+        {"sandbox_backend", res.sandbox_backend},
+        {"stdout", redact(res.stdout_text)},
+        {"stderr", redact(res.stderr_text)},
         {"duration_ms", res.duration_ms},
     });
 }
@@ -574,6 +667,17 @@ ToolResult AtomicToolRuntime::edit_file_impl(const nlohmann::json& args, TierKin
     if (!norm) {
         return ToolResult::failure("edit_file path escapes workspace root: " +
                                    args["path"].get<std::string>());
+    }
+
+    // Hard gate 0: Execution mode read-only blocks all file writes.
+    if (command_policy_.execution_mode == ExecutionMode::ReadOnly) {
+        return ToolResult::failure("Execution mode 'read-only' forbids file writes via edit_file");
+    }
+
+    // Hard gate 0b: Anti-self-escalation path guard (.git/hooks, .git/*, .thermal/*, host config/vault).
+    if (is_anti_self_escalation_path(*norm, abs_path)) {
+        return ToolResult::failure(
+            "Anti-self-escalation guard blocked write to protected security path: " + *norm);
     }
 
     // Hard gate 1: Physically reject edits to proposal.md.

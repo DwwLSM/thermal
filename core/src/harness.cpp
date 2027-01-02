@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "thermal/prompts.hpp"
+#include "thermal/secret_vault.hpp"
 
 namespace thermal {
 
@@ -261,9 +262,16 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
     result.jsonl_log_path = runs_root / (result.run_id + ".jsonl");
     const std::filesystem::path diff_path = runs_root / (result.run_id + ".diff");
 
+    SecretVault vault;
+    auto redactor = std::make_shared<SecretRedactor>(vault.all_secret_pairs_for_redaction());
+    const auto authorized_env = vault.authorized_env_pairs();
+    const std::string secret_names_hint = vault.authorized_names_prompt_hint();
+
     JsonlEventLog log(result.jsonl_log_path, result.run_id);
+    log.set_redactor(redactor);
     CircuitBreaker breaker(config_.budgets);
     AtomicToolRuntime tools(config_.workspace_root, config_.command_policy, command_runner_);
+    tools.set_secret_context(authorized_env, redactor);
     PlanPreFilter prefilter(config_.workspace_root);
     DeterministicIntentAuditor deterministic_auditor;
     LlmIntentAuditor llm_auditor(llm_client_, config_.l2);
@@ -437,12 +445,29 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
         req.working_dir = config_.workspace_root;
         req.timeout = std::chrono::milliseconds(config_.command_policy.default_timeout_ms);
         req.max_output_bytes = config_.command_policy.max_output_bytes;
+        req.scrub_env = true;
+        req.extra_env = authorized_env;
+        SandboxPolicy ver_pol{};
+        ver_pol.mode = config_.command_policy.execution_mode;
+        ver_pol.strict_mode = config_.command_policy.strict_mode;
+        ver_pol.allow_network = config_.command_policy.allow_network;
+        ver_pol.deny_patterns = config_.command_policy.deny_patterns;
+        ver_pol.ask_patterns = config_.command_policy.ask_patterns;
+        ver_pol.allow_patterns = config_.command_policy.executing_allowlist;
+        req.policy_override = ver_pol;
         auto cmd_res = command_runner_.run(req, config_.command_policy.executing_allowlist);
+        if (redactor && !redactor->empty()) {
+            cmd_res.stdout_text = redactor->redact_string(cmd_res.stdout_text);
+            cmd_res.stderr_text = redactor->redact_string(cmd_res.stderr_text);
+            cmd_res.rejection_reason = redactor->redact_string(cmd_res.rejection_reason);
+        }
         log.append("execution", "verification_result", PhaseKind::Verifying, tier,
                    {{"command", req.command},
                     {"allowed", cmd_res.allowed},
                     {"exit_code", cmd_res.exit_code},
                     {"timed_out", cmd_res.timed_out},
+                    {"isolation_level", std::string(to_string(cmd_res.isolation_level))},
+                    {"sandbox_backend", cmd_res.sandbox_backend},
                     {"stdout", cmd_res.stdout_text},
                     {"stderr", cmd_res.stderr_text},
                     {"duration_ms", cmd_res.duration_ms}});
@@ -452,7 +477,10 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
     // Enter Executing<TierL1>
     auto exec_l1_tok = StateMachine::approve_intent_audit<TierL1>(std::move(*approved_audit_tok));
     std::vector<ChatMessage> l1_msgs{
-        ChatMessage{"developer", std::string(kL1SystemPrompt), "", "", {}},
+        ChatMessage{"developer",
+                    std::string(kL1SystemPrompt) +
+                        (secret_names_hint.empty() ? std::string{} : ("\n" + secret_names_hint)),
+                    "", "", {}},
         ChatMessage{"user",
                     "[PHASE:EXECUTING:L1]\nExecute approved plan.md strictly within allowlist.\n\n" +
                         read_file_str(config_.workspace_root / "plan.md"),
@@ -583,7 +611,10 @@ HarnessRunResult HarnessEngine::run(const HarnessRunOptions& options) {
                {{"escalation", result.escalation ? result.escalation->to_json() : nlohmann::json::object()}});
 
     std::vector<ChatMessage> l2_msgs{
-        ChatMessage{"developer", std::string(kL2SystemPrompt), "", "", {}},
+        ChatMessage{"developer",
+                    std::string(kL2SystemPrompt) +
+                        (secret_names_hint.empty() ? std::string{} : ("\n" + secret_names_hint)),
+                    "", "", {}},
         ChatMessage{
             "user",
             "[PHASE:EXECUTING:L2]\nL1 escalated a conflict: " +

@@ -391,7 +391,12 @@ ThermalHttpServer::ThermalHttpServer(
     std::filesystem::path user_config_path)
     : config_(std::move(config)),
       user_config_path_(std::move(user_config_path)),
-      static_shell_dir_(std::move(static_shell_dir)) {
+      static_shell_dir_(std::move(static_shell_dir)),
+      vault_(
+          user_config_path_.has_parent_path() ? user_config_path_.parent_path() : SecretVault::default_vault_dir(),
+          user_config_path_ == UserSettings::default_config_path() &&
+              std::getenv("THERMAL_CONFIG_DIR") == nullptr &&
+              std::getenv("THERMAL_VAULT_DIR") == nullptr) {
     const bool had_user_file = std::filesystem::exists(user_config_path_);
     settings_ = UserSettings::load(user_config_path_);
     if (had_user_file) {
@@ -539,11 +544,19 @@ void ThermalHttpServer::ensure_log_locked() {
     const bool file_existed = std::filesystem::exists(session_.jsonl_log_path, ec);
     if (!active_log_ || active_log_->run_id() != session_.run_id) {
         active_log_ = std::make_unique<JsonlEventLog>(session_.jsonl_log_path, session_.run_id);
+        sync_log_redactor_locked();
         if (!file_existed) {
             active_log_->append("intent", "session_meta", session_.phase, session_.tier,
                                 {{"title", session_.title},
                                  {"workspace_path", config_.workspace_root.generic_string()}});
         }
+    }
+}
+
+void ThermalHttpServer::sync_log_redactor_locked() {
+    if (active_log_) {
+        active_log_->set_redactor(
+            std::make_shared<SecretRedactor>(vault_.all_secret_pairs_for_redaction()));
     }
 }
 
@@ -738,6 +751,76 @@ nlohmann::json ThermalHttpServer::handle_test_config(const nlohmann::json& body)
         {"reply_preview", resp.content.substr(0, 120)},
         {"error", resp.error},
     };
+}
+
+nlohmann::json ThermalHttpServer::handle_get_sandbox() {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const auto caps = probe_os_sandbox_capabilities();
+    return nlohmann::json{
+        {"ok", true},
+        {"capabilities", caps.to_json()},
+        {"mode", std::string(to_string(settings_.permissions.execution_mode))},
+        {"strict_mode", settings_.permissions.strict_mode},
+        {"allow_network", settings_.permissions.allow_network},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_list_secrets() {
+    const auto list = vault_.list_metadata();
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& s : list) {
+        arr.push_back(s.to_json());
+    }
+    return nlohmann::json{
+        {"ok", true},
+        {"backend", vault_.storage_backend_name()},
+        {"secrets", std::move(arr)},
+    };
+}
+
+nlohmann::json ThermalHttpServer::handle_set_secret(const nlohmann::json& body) {
+    if (!body.is_object()) {
+        return nlohmann::json{{"ok", false}, {"error", "Payload must be a JSON object"}};
+    }
+    const std::string name = body.value("name", std::string{});
+    const std::string value = body.value("value", std::string{});
+    const bool enabled = body.value("enabled", true);
+    std::string err;
+    if (!vault_.set_secret(name, value, enabled, &err)) {
+        return nlohmann::json{{"ok", false}, {"error", err}};
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        sync_log_redactor_locked();
+    }
+    return handle_list_secrets();
+}
+
+nlohmann::json ThermalHttpServer::handle_toggle_secret(const nlohmann::json& body) {
+    if (!body.is_object() || !body.contains("name") || !body["name"].is_string() ||
+        !body.contains("enabled") || !body["enabled"].is_boolean()) {
+        return nlohmann::json{{"ok", false}, {"error", "Required fields: string 'name' and boolean 'enabled'"}};
+    }
+    std::string err;
+    if (!vault_.set_enabled(body["name"].get<std::string>(), body["enabled"].get<bool>(), &err)) {
+        return nlohmann::json{{"ok", false}, {"error", err}};
+    }
+    return handle_list_secrets();
+}
+
+nlohmann::json ThermalHttpServer::handle_delete_secret(const nlohmann::json& body) {
+    if (!body.is_object() || !body.contains("name") || !body["name"].is_string()) {
+        return nlohmann::json{{"ok", false}, {"error", "Required field: string 'name'"}};
+    }
+    std::string err;
+    if (!vault_.remove_secret(body["name"].get<std::string>(), &err)) {
+        return nlohmann::json{{"ok", false}, {"error", err}};
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        sync_log_redactor_locked();
+    }
+    return handle_list_secrets();
 }
 
 nlohmann::json ThermalHttpServer::handle_post_workspace(const nlohmann::json& body) {
@@ -1090,6 +1173,7 @@ nlohmann::json ThermalHttpServer::handle_load_session(const nlohmann::json& body
     restored.diff_preview = capture_git_diff_preview(config_.workspace_root);
     session_ = std::move(restored);
     active_log_ = std::make_unique<JsonlEventLog>(session_.jsonl_log_path, session_.run_id);
+    sync_log_redactor_locked();
     refresh_workspace_info_locked();
     refresh_telemetry_locked();
 
@@ -1219,6 +1303,10 @@ void ThermalHttpServer::run_intent_chat_turn(
             "\nWhen the user asks to generate or refine proposal.md (or when scope is clear), "
             "output a clean ```markdown block starting with `# Proposal` containing "
             "`## Objective`, `## Invariants`, and `## Non-Goals`.";
+        const std::string secret_hint = vault_.authorized_names_prompt_hint();
+        if (!secret_hint.empty()) {
+            sys_prompt += "\n" + secret_hint;
+        }
         if (!current_proposal.empty()) {
             sys_prompt += "\nCurrent proposal.md draft:\n" + current_proposal;
         }
@@ -1367,7 +1455,10 @@ void ThermalHttpServer::run_planning_and_verification(
 
     AllowlistSandbox sb;
     LocalCommandRunner runner(sb);
+    auto redactor = std::make_shared<SecretRedactor>(vault_.all_secret_pairs_for_redaction());
     AtomicToolRuntime tools(local_cfg.workspace_root, local_cfg.command_policy, runner);
+    tools.set_secret_context(vault_.authorized_env_pairs(), redactor);
+    tools.set_cancel_flag(&cancel_run_requested_);
     PlanPreFilter prefilter(local_cfg.workspace_root);
     OpenAiCompatClient real_client;
 
@@ -1642,7 +1733,12 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
 
     AllowlistSandbox sb;
     LocalCommandRunner runner(sb);
+    auto redactor = std::make_shared<SecretRedactor>(vault_.all_secret_pairs_for_redaction());
+    const auto authorized_env = vault_.authorized_env_pairs();
+    const std::string secret_hint = vault_.authorized_names_prompt_hint();
     AtomicToolRuntime tools(local_cfg.workspace_root, local_cfg.command_policy, runner);
+    tools.set_secret_context(authorized_env, redactor);
+    tools.set_cancel_flag(&cancel_run_requested_);
     tools.set_approved_allowlist(approved_plan.allowlist);
 
     auto t0 = StateMachine::create_run(run_id);
@@ -1752,7 +1848,10 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
     OpenAiCompatClient real_client;
     CircuitBreaker cb(local_cfg.budgets);
     std::vector<ChatMessage> msgs{
-        ChatMessage{"developer", std::string(kL1SystemPrompt), "", "", nlohmann::json::array()},
+        ChatMessage{"developer",
+                    std::string(kL1SystemPrompt) +
+                        (secret_hint.empty() ? std::string{} : ("\n" + secret_hint)),
+                    "", "", nlohmann::json::array()},
         ChatMessage{"user",
                     "[PHASE:EXECUTING:L1]\nExecute approved plan.md strictly within allowlist.\n\n" + plan_md,
                     "", "", nlohmann::json::array()},
@@ -1818,11 +1917,28 @@ void ThermalHttpServer::run_l1_execution(std::string run_id, bool conflict_demo,
             cmd_req.working_dir = local_cfg.workspace_root;
             cmd_req.timeout = std::chrono::milliseconds(local_cfg.command_policy.default_timeout_ms);
             cmd_req.max_output_bytes = local_cfg.command_policy.max_output_bytes;
+            cmd_req.scrub_env = true;
+            cmd_req.extra_env = authorized_env;
+            cmd_req.cancel_flag = &cancel_run_requested_;
+            SandboxPolicy ver_pol{};
+            ver_pol.mode = local_cfg.command_policy.execution_mode;
+            ver_pol.strict_mode = local_cfg.command_policy.strict_mode;
+            ver_pol.allow_network = local_cfg.command_policy.allow_network;
+            ver_pol.deny_patterns = local_cfg.command_policy.deny_patterns;
+            ver_pol.ask_patterns = local_cfg.command_policy.ask_patterns;
+            ver_pol.allow_patterns = local_cfg.command_policy.executing_allowlist;
+            cmd_req.policy_override = ver_pol;
             auto cmd_res = runner.run(cmd_req, local_cfg.command_policy.executing_allowlist);
+            if (redactor && !redactor->empty()) {
+                cmd_res.stdout_text = redactor->redact_string(cmd_res.stdout_text);
+                cmd_res.stderr_text = redactor->redact_string(cmd_res.stderr_text);
+            }
             append_ev("execution", "verification_result", ver_tok.kind(), TierKind::L1,
                       {{"command", cmd_req.command},
                        {"allowed", cmd_res.allowed},
                        {"exit_code", cmd_res.exit_code},
+                       {"isolation_level", std::string(to_string(cmd_res.isolation_level))},
+                       {"sandbox_backend", cmd_res.sandbox_backend},
                        {"stdout", cmd_res.stdout_text},
                        {"stderr", cmd_res.stderr_text},
                        {"duration_ms", cmd_res.duration_ms}});
@@ -1961,7 +2077,12 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
 
     AllowlistSandbox sb;
     LocalCommandRunner runner(sb);
+    auto redactor = std::make_shared<SecretRedactor>(vault_.all_secret_pairs_for_redaction());
+    const auto authorized_env = vault_.authorized_env_pairs();
+    const std::string secret_hint = vault_.authorized_names_prompt_hint();
     AtomicToolRuntime tools(local_cfg.workspace_root, local_cfg.command_policy, runner);
+    tools.set_secret_context(authorized_env, redactor);
+    tools.set_cancel_flag(&cancel_run_requested_);
     tools.set_approved_allowlist(approved_plan.allowlist);
     PlanPreFilter prefilter(local_cfg.workspace_root);
 
@@ -2065,7 +2186,10 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
     LlmIntentAuditor llm_auditor(real_client, local_cfg.l2);
     CircuitBreaker cb(local_cfg.budgets);
     std::vector<ChatMessage> msgs{
-        ChatMessage{"developer", std::string(kL2SystemPrompt), "", "", nlohmann::json::array()},
+        ChatMessage{"developer",
+                    std::string(kL2SystemPrompt) +
+                        (secret_hint.empty() ? std::string{} : ("\n" + secret_hint)),
+                    "", "", nlohmann::json::array()},
         ChatMessage{
             "user",
             "[PHASE:EXECUTING:L2]\nEscalation report: " +
@@ -2134,10 +2258,28 @@ void ThermalHttpServer::run_l2_elevation(std::string run_id, bool mock_mode) {
             cmd_req.working_dir = local_cfg.workspace_root;
             cmd_req.timeout = std::chrono::milliseconds(local_cfg.command_policy.default_timeout_ms);
             cmd_req.max_output_bytes = local_cfg.command_policy.max_output_bytes;
+            cmd_req.scrub_env = true;
+            cmd_req.extra_env = authorized_env;
+            cmd_req.cancel_flag = &cancel_run_requested_;
+            SandboxPolicy ver_pol{};
+            ver_pol.mode = local_cfg.command_policy.execution_mode;
+            ver_pol.strict_mode = local_cfg.command_policy.strict_mode;
+            ver_pol.allow_network = local_cfg.command_policy.allow_network;
+            ver_pol.deny_patterns = local_cfg.command_policy.deny_patterns;
+            ver_pol.ask_patterns = local_cfg.command_policy.ask_patterns;
+            ver_pol.allow_patterns = local_cfg.command_policy.executing_allowlist;
+            cmd_req.policy_override = ver_pol;
             auto cmd_res = runner.run(cmd_req, local_cfg.command_policy.executing_allowlist);
+            if (redactor && !redactor->empty()) {
+                cmd_res.stdout_text = redactor->redact_string(cmd_res.stdout_text);
+                cmd_res.stderr_text = redactor->redact_string(cmd_res.stderr_text);
+            }
             append_ev("execution", "verification_result", ver_tok.kind(), TierKind::L2,
                       {{"command", cmd_req.command},
+                       {"allowed", cmd_res.allowed},
                        {"exit_code", cmd_res.exit_code},
+                       {"isolation_level", std::string(to_string(cmd_res.isolation_level))},
+                       {"sandbox_backend", cmd_res.sandbox_backend},
                        {"stdout", cmd_res.stdout_text},
                        {"stderr", cmd_res.stderr_text},
                        {"duration_ms", cmd_res.duration_ms}});
@@ -2525,10 +2667,21 @@ void ThermalHttpServer::register_routes() {
         nlohmann::json j{
             {"ok", true},
             {"name", "thermal-core"},
-            {"version", "0.2.0"},
+            {"version", "0.3.0"},
             {"bind", "127.0.0.1"},
+            {"sandbox", probe_os_sandbox_capabilities().to_json()},
         };
         res.set_content(j.dump(), "application/json");
+    });
+
+    server_.Get("/api/sandbox", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        res.set_content(handle_get_sandbox().dump(), "application/json");
+    });
+
+    server_.Get("/api/secrets", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_local_cors(req, res);
+        res.set_content(handle_list_secrets().dump(), "application/json");
     });
 
     server_.Get("/api/state", [this](const httplib::Request& req, httplib::Response& res) {
@@ -2610,6 +2763,9 @@ void ThermalHttpServer::register_routes() {
 
     bind_post("/api/workspace", [this](const nlohmann::json& b) { return handle_post_workspace(b); });
     bind_post("/api/workspace/browse", [this](const nlohmann::json& b) { return handle_browse_workspace(b); });
+    bind_post("/api/secrets", [this](const nlohmann::json& b) { return handle_set_secret(b); });
+    bind_post("/api/secrets/toggle", [this](const nlohmann::json& b) { return handle_toggle_secret(b); });
+    bind_post("/api/secrets/delete", [this](const nlohmann::json& b) { return handle_delete_secret(b); });
     bind_post("/api/docs", [this](const nlohmann::json& b) { return handle_save_docs(b); });
     bind_post("/api/sessions", [this](const nlohmann::json& b) { return handle_new_session(b); });
     bind_post("/api/sessions/load", [this](const nlohmann::json& b) { return handle_load_session(b); });

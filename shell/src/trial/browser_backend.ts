@@ -9,6 +9,8 @@ import type {
   IntentChatMessage,
   PreFilterState,
   RunTelemetry,
+  SandboxInfoReply,
+  SecretsReply,
   SessionLoadReply,
   SessionsReply,
   SessionState,
@@ -43,6 +45,7 @@ import {
   toMaskedUserConfig,
 } from "./openai_browser";
 import { BrowserSessionStore, PersistedSession } from "./session_store";
+import { BrowserSecretVault } from "./secret_vault";
 import {
   DEFAULT_TRIAL_PROPOSAL,
   pickLocalDirectoryIntoVfs,
@@ -296,6 +299,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private readonly vfs: VirtualWorkspace;
   private readonly runtime: BrowserToolRuntime;
   private readonly store: BrowserSessionStore;
+  private readonly vault: BrowserSecretVault;
   private readonly webllm: WebLlmBrowserEngine;
   private readonly thermalQ4: ThermalQ4BrowserEngine;
   private recentWorkspaces: string[];
@@ -328,7 +332,17 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.vfs = new VirtualWorkspace("vfs://starter-calc", false);
     this.runtime = new BrowserToolRuntime(this.vfs);
     this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
+    this.runtime.setPolicy({
+      mode: this.settings.permissions.execution_mode ?? "workspace-write",
+      denyPatterns: this.settings.permissions.deny_patterns ?? [],
+      askPatterns: this.settings.permissions.ask_patterns ?? [],
+    });
     this.store = new BrowserSessionStore();
+    this.vault = new BrowserSecretVault();
+    this.runtime.setSecretHooks(
+      () => this.vault.getAuthorizedEnvMap(),
+      (text) => this.vault.redactString(text)
+    );
     this.webllm = new WebLlmBrowserEngine();
     this.thermalQ4 = new ThermalQ4BrowserEngine();
     this.recentWorkspaces = ["vfs://starter-calc"];
@@ -570,7 +584,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       type,
       phase: phaseOverride ?? this.phase,
       tier: tierOverride ?? this.tier,
-      payload,
+      payload: this.vault.redactValue(payload),
     };
     this.events.push(rec);
     if (this.onEventCb) {
@@ -613,6 +627,79 @@ export class BrowserTrialBackend implements ThermalBackend {
       config: toMaskedUserConfig(this.settings, this.vfs.name, this.recentWorkspaces),
       workspace: this.workspaceInfo(),
     };
+  }
+
+  async getSandboxInfo(): Promise<SandboxInfoReply> {
+    await this.initPromise;
+    return {
+      ok: true,
+      capabilities: {
+        level: "partial",
+        backend: "browser-web-worker",
+        os: "browser",
+        process_tree_kill: true,
+        env_scrubbing: true,
+        network_isolated: false,
+        filesystem_confined: true,
+        detail: "Browser sandboxed Web Worker + VFS/FileSystemAccess isolation + IndexedDB Web Crypto vault",
+      },
+      mode: this.settings.permissions.execution_mode ?? "workspace-write",
+      strict_mode: Boolean(this.settings.permissions.strict_mode),
+      allow_network: Boolean(this.settings.permissions.allow_network),
+    };
+  }
+
+  async listSecrets(): Promise<SecretsReply> {
+    await this.initPromise;
+    const secrets = await this.vault.listMetadata();
+    return {
+      ok: true,
+      backend: this.vault.getBackendLabel(),
+      session_only: this.vault.isSessionOnly(),
+      secrets,
+    };
+  }
+
+  async setSecret(name: string, value: string, enabled = true): Promise<SecretsReply> {
+    await this.initPromise;
+    const res = await this.vault.setSecret(name, value, enabled);
+    return {
+      ok: res.ok,
+      error: res.error,
+      backend: this.vault.getBackendLabel(),
+      session_only: this.vault.isSessionOnly(),
+      secrets: res.secrets,
+    };
+  }
+
+  async toggleSecret(name: string, enabled: boolean): Promise<SecretsReply> {
+    await this.initPromise;
+    const res = await this.vault.toggleSecret(name, enabled);
+    return {
+      ok: res.ok,
+      error: res.error,
+      backend: this.vault.getBackendLabel(),
+      session_only: this.vault.isSessionOnly(),
+      secrets: res.secrets,
+    };
+  }
+
+  async deleteSecret(name: string): Promise<SecretsReply> {
+    await this.initPromise;
+    const res = await this.vault.deleteSecret(name);
+    return {
+      ok: res.ok,
+      error: res.error,
+      backend: this.vault.getBackendLabel(),
+      session_only: this.vault.isSessionOnly(),
+      secrets: res.secrets,
+    };
+  }
+
+  async setVaultSessionOnly(sessionOnly: boolean): Promise<SecretsReply> {
+    await this.initPromise;
+    await this.vault.setSessionOnly(sessionOnly);
+    return this.listSecrets();
   }
 
   private isWebGpuEndpoint(ep: StoredEndpoint): boolean {
@@ -778,6 +865,36 @@ export class BrowserTrialBackend implements ThermalBackend {
           .filter(Boolean);
         this.runtime.setExecutingCmdAllowlist(this.settings.permissions.executing_allowlist);
       }
+      if (Array.isArray(p.deny_patterns)) {
+        this.settings.permissions.deny_patterns = p.deny_patterns
+          .map(String)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      if (Array.isArray(p.ask_patterns)) {
+        this.settings.permissions.ask_patterns = p.ask_patterns
+          .map(String)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      if (
+        p.execution_mode === "read-only" ||
+        p.execution_mode === "workspace-write" ||
+        p.execution_mode === "danger-full-access"
+      ) {
+        this.settings.permissions.execution_mode = p.execution_mode;
+      }
+      if (typeof p.strict_mode === "boolean") {
+        this.settings.permissions.strict_mode = p.strict_mode;
+      }
+      if (typeof p.allow_network === "boolean") {
+        this.settings.permissions.allow_network = p.allow_network;
+      }
+      this.runtime.setPolicy({
+        mode: this.settings.permissions.execution_mode ?? "workspace-write",
+        denyPatterns: this.settings.permissions.deny_patterns ?? [],
+        askPatterns: this.settings.permissions.ask_patterns ?? [],
+      });
       if (typeof p.max_iterations === "number" && p.max_iterations >= 2) {
         this.settings.permissions.max_iterations = Math.floor(p.max_iterations);
       }
@@ -1082,10 +1199,11 @@ export class BrowserTrialBackend implements ThermalBackend {
       .slice(0, 60)
       .map((e) => `- ${e.path} (${e.bytes} B)`)
       .join("\n");
+    const secretHint = await this.vault.getAuthorizedPromptHint();
     const msgs: ChatMessageParam[] = [
       {
         role: "system",
-        content: `${INTENT_SYSTEM_PROMPT}\n\nCurrent workspace (${this.vfs.name}):\n${filesOverview}\n\nCurrent proposal.md:\n${this.proposalMd}`,
+        content: `${INTENT_SYSTEM_PROMPT}${secretHint ? `\n${secretHint}` : ""}\n\nCurrent workspace (${this.vfs.name}):\n${filesOverview}\n\nCurrent proposal.md:\n${this.proposalMd}`,
       },
       ...this.intentMessages.map((m) => ({ role: m.role, content: m.content })),
     ];
@@ -1792,9 +1910,15 @@ export class BrowserTrialBackend implements ThermalBackend {
   private async runLiveExecution(activeTier: "L1" | "L2"): Promise<void> {
     const ep = resolveRoleEndpoint(this.settings, activeTier === "L1" ? "l1" : "l2");
     const acceptance = this.prefilter?.acceptance_command || "node tests/test_math.js";
+    const secretHint = await this.vault.getAuthorizedPromptHint();
 
     const messages: ChatMessageParam[] = [
-      { role: "system", content: activeTier === "L1" ? L1_SYSTEM_PROMPT : L2_SYSTEM_PROMPT },
+      {
+        role: "system",
+        content:
+          (activeTier === "L1" ? L1_SYSTEM_PROMPT : L2_SYSTEM_PROMPT) +
+          (secretHint ? `\n${secretHint}` : ""),
+      },
       {
         role: "user",
         content:

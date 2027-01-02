@@ -2,6 +2,7 @@ import "./styles.css";
 
 import { createBackend, type ThermalBackend } from "./client";
 import { type InspectorState, renderInspectorDrawer } from "./components/inspector";
+import { renderKeysModal } from "./components/keys";
 import { type PaletteCommand, renderCommandPalette } from "./components/palette";
 import {
   buildSettingsDraft,
@@ -16,13 +17,17 @@ import {
   renderMainStage,
   type StreamingOverlay,
 } from "./components/stage";
+import { type DetectedSecret, detectSecretInText } from "./secret_patterns";
 import type {
   ConfigTestReply,
   EventRecord,
+  ExecutionMode,
   InspectorTab,
   LayoutMode,
   LocalEngineStatus,
   MaskedUserConfig,
+  SandboxInfoReply,
+  SecretMetadata,
   SessionState,
   SessionSummary,
   StageMode,
@@ -40,6 +45,7 @@ const SLASH_COMMANDS: PopoverOption[] = [
   { label: "/files", desc: "Open Files & Git Diff drawer", insert: "/files", isCommand: true },
   { label: "/docs", desc: "Open proposal.md / plan.md drawer", insert: "/docs", isCommand: true },
   { label: "/trajectory", desc: "Open Trajectory & Telemetry drawer", insert: "/trajectory", isCommand: true },
+  { label: "/keys", desc: "Open Keys & Secret Vault", insert: "/keys", isCommand: true },
   { label: "/settings", desc: "Open Model & Provider settings", insert: "/settings", isCommand: true },
 ];
 
@@ -104,6 +110,19 @@ class ThermalWorkbenchApp {
   private settingsTesting = false;
   private settingsSaving = false;
   private testResult: ConfigTestReply | null = null;
+
+  // Keys / Secret Vault & Sandbox state
+  private keysOpen = false;
+  private secrets: SecretMetadata[] = [];
+  private vaultBackend = "";
+  private vaultSessionOnly = false;
+  private keyDraftName = "";
+  private keyDraftValue = "";
+  private keyDraftEnabled = true;
+  private keySaving = false;
+  private sandboxInfo: SandboxInfoReply | null = null;
+  private detectedSecret: DetectedSecret | null = null;
+  private dismissedSecretValue = "";
 
   // Command palette state
   private paletteOpen = false;
@@ -187,14 +206,24 @@ class ThermalWorkbenchApp {
   }
 
   private async reloadAllFromBackend(): Promise<void> {
-    const [cfgRes, state, sessRes] = await Promise.all([
+    const [cfgRes, state, sessRes, sbRes, secRes] = await Promise.all([
       this.api.getConfig(),
       this.api.getState(),
       this.api.listSessions(),
+      this.api.getSandboxInfo().catch(() => null),
+      this.api.listSecrets().catch(() => null),
     ]);
     if (cfgRes.ok && cfgRes.config) {
       this.config = cfgRes.config;
       this.activeTier = cfgRes.config.planner_tier;
+    }
+    if (sbRes && sbRes.ok) {
+      this.sandboxInfo = sbRes;
+    }
+    if (secRes && secRes.ok) {
+      this.secrets = secRes.secrets ?? [];
+      this.vaultBackend = secRes.backend ?? "";
+      this.vaultSessionOnly = Boolean(secRes.session_only);
     }
     if (state) {
       this.state = state;
@@ -425,8 +454,85 @@ class ThermalWorkbenchApp {
     }
     this.settingsTab = tab;
     this.testResult = null;
+    this.keysOpen = false;
     this.settingsOpen = true;
     this.render();
+  }
+
+  private async openKeys(prefillName = ""): Promise<void> {
+    this.settingsOpen = false;
+    this.keysOpen = true;
+    if (prefillName) this.keyDraftName = prefillName;
+    try {
+      const res = await this.api.listSecrets();
+      if (res.ok) {
+        this.secrets = res.secrets ?? [];
+        this.vaultBackend = res.backend ?? "";
+        this.vaultSessionOnly = Boolean(res.session_only);
+      }
+    } catch {
+      // Keep cached list
+    }
+    this.render();
+  }
+
+  private updateComposerSecretDetection(): void {
+    const found = detectSecretInText(this.composerText);
+    if (found && found.value === this.dismissedSecretValue) {
+      this.detectedSecret = null;
+      return;
+    }
+    this.detectedSecret = found;
+  }
+
+  private async handleMoveDetectedSecretToVault(): Promise<void> {
+    const det = this.detectedSecret;
+    if (!det) return;
+    const res = await this.api.setSecret(det.suggestedName, det.value, true);
+    if (!res.ok) {
+      this.showToast(res.error ?? "Failed to store secret in Keys", true);
+      return;
+    }
+    this.secrets = res.secrets ?? this.secrets;
+    this.vaultBackend = res.backend ?? this.vaultBackend;
+    this.composerText = this.composerText.split(det.value).join(`$${det.suggestedName}`);
+    this.detectedSecret = null;
+    this.dismissedSecretValue = "";
+    this.updateComposerSecretDetection();
+    this.showToast(`Moved to Keys as $${det.suggestedName} (enabled for session).`);
+    this.render();
+    this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+  }
+
+  private async handleSaveSecretFromModal(): Promise<void> {
+    const nameEl = this.root.querySelector<HTMLInputElement>("#key-draft-name");
+    const valEl = this.root.querySelector<HTMLInputElement>("#key-draft-value");
+    const enEl = this.root.querySelector<HTMLInputElement>("#key-draft-enabled");
+    this.keyDraftName = nameEl?.value.trim() ?? this.keyDraftName;
+    this.keyDraftValue = valEl?.value.trim() ?? this.keyDraftValue;
+    this.keyDraftEnabled = enEl ? enEl.checked : this.keyDraftEnabled;
+    if (!this.keyDraftName || !this.keyDraftValue) {
+      this.showToast("Key name and secret value are required.", true);
+      return;
+    }
+    this.keySaving = true;
+    this.render();
+    try {
+      const res = await this.api.setSecret(this.keyDraftName, this.keyDraftValue, this.keyDraftEnabled);
+      if (!res.ok) {
+        this.showToast(res.error ?? "Failed to save secret", true);
+      } else {
+        this.secrets = res.secrets ?? [];
+        this.vaultBackend = res.backend ?? this.vaultBackend;
+        this.keyDraftName = "";
+        this.keyDraftValue = "";
+        this.keyDraftEnabled = true;
+        this.showToast("Secret saved to local vault.");
+      }
+    } finally {
+      this.keySaving = false;
+      this.render();
+    }
   }
 
   private getPaletteCommands(): PaletteCommand[] {
@@ -478,6 +584,7 @@ class ThermalWorkbenchApp {
       { id: "push_prop", title: "Push proposal.md to Execution", run: () => this.handlePushProposal() },
       { id: "approve_plan", title: "Approve Verified Plan & Run L1", run: () => this.handleApprovePlan() },
       { id: "rollback", title: "Rollback Workspace to Git Baseline", run: () => this.handleRollback() },
+      { id: "keys", title: "Open Keys & Secret Vault", run: () => this.openKeys() },
       { id: "settings", title: "Open Settings (Models, Permissions, Workspace)", run: () => this.openSettings("models") },
       {
         id: "toggle_sidebar",
@@ -517,6 +624,9 @@ class ThermalWorkbenchApp {
       } else if (e.key === "Escape") {
         if (this.paletteOpen) {
           this.paletteOpen = false;
+          this.render();
+        } else if (this.keysOpen) {
+          this.keysOpen = false;
           this.render();
         } else if (this.settingsOpen) {
           this.settingsOpen = false;
@@ -590,6 +700,9 @@ class ThermalWorkbenchApp {
         break;
       case "/trajectory":
         this.openInspector("trajectory");
+        break;
+      case "/keys":
+        await this.openKeys();
         break;
       case "/settings":
         this.openSettings("models");
@@ -795,9 +908,17 @@ class ThermalWorkbenchApp {
       if (rl2p) draft.l2ProviderId = rl2p.value;
       if (rl2m) draft.l2Model = rl2m.value.trim();
     } else if (this.settingsTab === "permissions") {
+      const em = this.root.querySelector<HTMLSelectElement>("#perm-exec-mode");
+      const sm = this.root.querySelector<HTMLInputElement>("#perm-strict-mode");
+      const an = this.root.querySelector<HTMLInputElement>("#perm-allow-network");
       const mi = this.root.querySelector<HTMLInputElement>("#perm-max-iter");
       const mr = this.root.querySelector<HTMLInputElement>("#perm-max-rej");
       const ar = this.root.querySelector<HTMLInputElement>("#perm-auto-rollback");
+      if (em) {
+        draft.permissions.execution_mode = em.value as ExecutionMode;
+      }
+      if (sm) draft.permissions.strict_mode = sm.checked;
+      if (an) draft.permissions.allow_network = an.checked;
       if (mi) draft.permissions.max_iterations = Math.max(2, Number(mi.value) || 24);
       if (mr) draft.permissions.max_plan_rejections = Math.max(1, Number(mr.value) || 3);
       if (ar) draft.permissions.auto_rollback = ar.checked;
@@ -858,6 +979,8 @@ class ThermalWorkbenchApp {
         this.showToast(res.error ?? "Failed to save settings", true);
       } else {
         if (res.config) this.config = res.config;
+        const sbRes = await this.api.getSandboxInfo().catch(() => null);
+        if (sbRes && sbRes.ok) this.sandboxInfo = sbRes;
         this.activeTier = this.settingsDraft.plannerTier;
         this.settingsOpen = false;
         this.showToast("Settings saved.");
@@ -908,12 +1031,16 @@ class ThermalWorkbenchApp {
       }
     }
 
+    const authorizedSecretCount = this.secrets.filter((s) => s.enabled).length;
+
     const sidebarHtml = renderSidebar({
       collapsed: this.sidebarCollapsed,
       workspace: this.state?.workspace ?? null,
       config: this.config,
       sessions: this.sessions,
       activeSessionId: this.state?.run_id ?? "",
+      authorizedSecretCount,
+      totalSecretCount: this.secrets.length,
     });
 
     const stageHtml = renderMainStage({
@@ -938,6 +1065,9 @@ class ThermalWorkbenchApp {
           ? this.thermalQ4Status
           : this.webGpuStatus,
       localEngineStatus: this.localEngineStatus,
+      sandboxInfo: this.sandboxInfo,
+      detectedSecret: this.detectedSecret,
+      authorizedSecretCount,
     });
 
     const inspectorHtml = renderInspectorDrawer({
@@ -964,8 +1094,24 @@ class ThermalWorkbenchApp {
             localEngineStatus: this.localEngineStatus,
             localEngineUrlDraft: this.localEngineUrlDraft,
             localEngineConnecting: this.localEngineConnecting,
+            sandboxInfo: this.sandboxInfo,
           })
         : "";
+
+    const keysHtml = this.keysOpen
+      ? renderKeysModal({
+          open: true,
+          secrets: this.secrets,
+          backend: this.vaultBackend,
+          draftName: this.keyDraftName,
+          draftValue: this.keyDraftValue,
+          draftEnabled: this.keyDraftEnabled,
+          saving: this.keySaving,
+          isTrial: isTrialMode,
+          localEngineConnected: Boolean(this.localEngineStatus?.connected),
+          sessionOnly: this.vaultSessionOnly,
+        })
+      : "";
 
     const paletteHtml = renderCommandPalette({
       open: this.paletteOpen,
@@ -981,6 +1127,7 @@ class ThermalWorkbenchApp {
         ${inspectorHtml}
       </div>
       ${settingsHtml}
+      ${keysHtml}
       ${paletteHtml}
       <div id="app-toast" class="toast ${this.toastText ? "" : "hidden"} ${this.toastIsErr ? "err" : ""}">${this.toastText}</div>
     `;
@@ -1032,6 +1179,15 @@ class ThermalWorkbenchApp {
     });
     this.root.querySelector("#btn-open-settings")?.addEventListener("click", () => {
       this.openSettings("models");
+    });
+    this.root.querySelector("#btn-open-keys")?.addEventListener("click", () => {
+      void this.openKeys();
+    });
+    this.root.querySelector("#btn-topbar-keys")?.addEventListener("click", () => {
+      void this.openKeys();
+    });
+    this.root.querySelector("#btn-topbar-sandbox")?.addEventListener("click", () => {
+      this.openSettings("permissions");
     });
     this.root.querySelector("#btn-hero-configure")?.addEventListener("click", () => {
       this.openSettings("models");
@@ -1166,8 +1322,11 @@ class ThermalWorkbenchApp {
         composer.style.height = "auto";
         composer.style.height = `${Math.min(180, Math.max(24, composer.scrollHeight))}px`;
         const hadPop = this.popoverItems.length > 0;
+        const prevSecret = this.detectedSecret?.value ?? "";
         this.computePopover(this.composerText);
-        if (hadPop || this.popoverItems.length > 0) {
+        this.updateComposerSecretDetection();
+        const nextSecret = this.detectedSecret?.value ?? "";
+        if (hadPop || this.popoverItems.length > 0 || prevSecret !== nextSecret) {
           this.render();
         }
       });
@@ -1462,6 +1621,130 @@ class ThermalWorkbenchApp {
         }
       });
     }
+    this.root.querySelector("#btn-paste-guard-move")?.addEventListener("click", () => {
+      void this.handleMoveDetectedSecretToVault();
+    });
+    this.root.querySelector("#btn-paste-guard-dismiss")?.addEventListener("click", () => {
+      if (this.detectedSecret) {
+        this.dismissedSecretValue = this.detectedSecret.value;
+        this.detectedSecret = null;
+        this.render();
+      }
+    });
+
+    // Keys / Secret Vault Modal events
+    this.root.querySelector("#keys-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.keysOpen = false;
+        this.render();
+      }
+    });
+    this.root.querySelector("#btn-close-keys")?.addEventListener("click", () => {
+      this.keysOpen = false;
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-key-slot]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const slot = el.dataset.keySlot;
+        if (!slot) return;
+        this.keyDraftName = slot;
+        this.render();
+        this.root.querySelector<HTMLInputElement>("#key-draft-value")?.focus();
+      });
+    });
+    this.root.querySelector("#btn-save-secret")?.addEventListener("click", () => {
+      void this.handleSaveSecretFromModal();
+    });
+    this.root.querySelectorAll<HTMLInputElement>("[data-toggle-secret]").forEach((el) => {
+      el.addEventListener("change", async () => {
+        const name = el.dataset.toggleSecret;
+        if (!name) return;
+        const res = await this.api.toggleSecret(name, el.checked);
+        if (!res.ok) {
+          this.showToast(res.error ?? "Failed to update secret toggle", true);
+        } else {
+          this.secrets = res.secrets ?? this.secrets;
+          this.showToast(
+            el.checked
+              ? `$${name} authorized for child processes.`
+              : `$${name} disabled for this session.`
+          );
+        }
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-delete-secret]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const name = el.dataset.deleteSecret;
+        if (!name) return;
+        const res = await this.api.deleteSecret(name);
+        if (!res.ok) {
+          this.showToast(res.error ?? "Failed to delete secret", true);
+        } else {
+          this.secrets = res.secrets ?? [];
+          this.showToast(`Deleted $${name} from vault.`);
+        }
+        this.render();
+      });
+    });
+    this.root.querySelector<HTMLInputElement>("#keys-session-only")?.addEventListener("change", async (e) => {
+      const checked = (e.currentTarget as HTMLInputElement).checked;
+      if (!this.api.setVaultSessionOnly) return;
+      const res = await this.api.setVaultSessionOnly(checked);
+      if (res.ok) {
+        this.secrets = res.secrets ?? this.secrets;
+        this.vaultBackend = res.backend ?? this.vaultBackend;
+        this.vaultSessionOnly = Boolean(res.session_only);
+        this.showToast(
+          checked
+            ? "Session-only mode enabled (keys stay in memory only)."
+            : "Encrypted IndexedDB persistence enabled."
+        );
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#btn-add-deny")?.addEventListener("click", () => {
+      const inp = this.root.querySelector<HTMLInputElement>("#new-deny-cmd");
+      const val = inp?.value.trim();
+      if (!val || !this.settingsDraft) return;
+      this.syncSettingsInputsIntoDraft();
+      const list = (this.settingsDraft.permissions.deny_patterns ??= []);
+      if (!list.includes(val)) list.push(val);
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-remove-deny]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (!this.settingsDraft) return;
+        this.syncSettingsInputsIntoDraft();
+        const idx = Number(el.dataset.removeDeny ?? "-1");
+        if (idx >= 0 && this.settingsDraft.permissions.deny_patterns) {
+          this.settingsDraft.permissions.deny_patterns.splice(idx, 1);
+          this.render();
+        }
+      });
+    });
+    this.root.querySelector("#btn-add-ask")?.addEventListener("click", () => {
+      const inp = this.root.querySelector<HTMLInputElement>("#new-ask-cmd");
+      const val = inp?.value.trim();
+      if (!val || !this.settingsDraft) return;
+      this.syncSettingsInputsIntoDraft();
+      const list = (this.settingsDraft.permissions.ask_patterns ??= []);
+      if (!list.includes(val)) list.push(val);
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-remove-ask]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (!this.settingsDraft) return;
+        this.syncSettingsInputsIntoDraft();
+        const idx = Number(el.dataset.removeAsk ?? "-1");
+        if (idx >= 0 && this.settingsDraft.permissions.ask_patterns) {
+          this.settingsDraft.permissions.ask_patterns.splice(idx, 1);
+          this.render();
+        }
+      });
+    });
+
     this.root.querySelector("#btn-add-allow")?.addEventListener("click", () => {
       const inp = this.root.querySelector<HTMLInputElement>("#new-allow-cmd");
       const val = inp?.value.trim();

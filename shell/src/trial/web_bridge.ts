@@ -6,6 +6,8 @@ import type {
   ConfigTestReply,
   EventRecord,
   LocalEngineStatus,
+  SandboxInfoReply,
+  SecretsReply,
   SessionLoadReply,
   SessionsReply,
   SessionState,
@@ -154,6 +156,27 @@ export class WebWorkbenchBackend implements ThermalBackend {
   }
   testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
     return this.active().testConnection(payload);
+  }
+  getSandboxInfo(): Promise<SandboxInfoReply> {
+    return this.active().getSandboxInfo();
+  }
+  listSecrets(): Promise<SecretsReply> {
+    return this.active().listSecrets();
+  }
+  setSecret(name: string, value: string, enabled = true): Promise<SecretsReply> {
+    return this.active().setSecret(name, value, enabled);
+  }
+  toggleSecret(name: string, enabled: boolean): Promise<SecretsReply> {
+    return this.active().toggleSecret(name, enabled);
+  }
+  deleteSecret(name: string): Promise<SecretsReply> {
+    return this.active().deleteSecret(name);
+  }
+  setVaultSessionOnly(sessionOnly: boolean): Promise<SecretsReply> {
+    if (this.localBackend) {
+      return this.localBackend.listSecrets();
+    }
+    return this.browserBackend.setVaultSessionOnly(sessionOnly);
   }
   setWorkspace(path: string): Promise<WorkspaceReply> {
     return this.active().setWorkspace(path);

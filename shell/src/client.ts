@@ -4,6 +4,8 @@ import type {
   ConfigReply,
   ConfigTestReply,
   EventRecord,
+  SandboxInfoReply,
+  SecretsReply,
   SessionLoadReply,
   SessionsReply,
   SessionState,
@@ -41,6 +43,28 @@ export class HttpBackend implements ThermalBackend {
 
   async testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply> {
     return this.post<ConfigTestReply>("/api/config/test", payload);
+  }
+
+  async getSandboxInfo(): Promise<SandboxInfoReply> {
+    const res = await fetch(`${this.baseUrl}/api/sandbox`);
+    return (await res.json()) as SandboxInfoReply;
+  }
+
+  async listSecrets(): Promise<SecretsReply> {
+    const res = await fetch(`${this.baseUrl}/api/secrets`);
+    return (await res.json()) as SecretsReply;
+  }
+
+  async setSecret(name: string, value: string, enabled = true): Promise<SecretsReply> {
+    return this.post<SecretsReply>("/api/secrets", { name, value, enabled });
+  }
+
+  async toggleSecret(name: string, enabled: boolean): Promise<SecretsReply> {
+    return this.post<SecretsReply>("/api/secrets/toggle", { name, enabled });
+  }
+
+  async deleteSecret(name: string): Promise<SecretsReply> {
+    return this.post<SecretsReply>("/api/secrets/delete", { name });
   }
 
   async setWorkspace(path: string): Promise<WorkspaceReply> {

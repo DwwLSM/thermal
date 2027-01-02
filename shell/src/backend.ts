@@ -4,6 +4,8 @@ import type {
   ConfigTestReply,
   EventRecord,
   LocalEngineStatus,
+  SandboxInfoReply,
+  SecretsReply,
   SessionLoadReply,
   SessionsReply,
   SessionState,
@@ -29,6 +31,12 @@ export interface ThermalBackend {
   getConfig(): Promise<ConfigReply>;
   saveConfig(payload: Record<string, unknown>): Promise<ConfigReply>;
   testConnection(payload: Record<string, unknown>): Promise<ConfigTestReply>;
+  getSandboxInfo(): Promise<SandboxInfoReply>;
+  listSecrets(): Promise<SecretsReply>;
+  setSecret(name: string, value: string, enabled?: boolean): Promise<SecretsReply>;
+  toggleSecret(name: string, enabled: boolean): Promise<SecretsReply>;
+  deleteSecret(name: string): Promise<SecretsReply>;
+  setVaultSessionOnly?(sessionOnly: boolean): Promise<SecretsReply>;
   setWorkspace(path: string): Promise<WorkspaceReply>;
   browseWorkspace(initialDir?: string): Promise<WorkspaceReply>;
 

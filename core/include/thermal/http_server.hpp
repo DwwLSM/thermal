@@ -21,6 +21,8 @@
 #include "thermal/jsonl_log.hpp"
 #include "thermal/openai_client.hpp"
 #include "thermal/prefilter.hpp"
+#include "thermal/sandbox.hpp"
+#include "thermal/secret_vault.hpp"
 #include "thermal/user_settings.hpp"
 
 namespace thermal {
@@ -122,6 +124,7 @@ private:
     void register_routes();
     std::filesystem::path runs_root_locked() const;
     void ensure_log_locked();
+    void sync_log_redactor_locked();
     void seed_demo_workspace_if_needed_locked();
     void refresh_telemetry_locked();
     void refresh_workspace_info_locked();
@@ -153,6 +156,11 @@ private:
     nlohmann::json handle_get_config();
     nlohmann::json handle_post_config(const nlohmann::json& body);
     nlohmann::json handle_test_config(const nlohmann::json& body);
+    nlohmann::json handle_get_sandbox();
+    nlohmann::json handle_list_secrets();
+    nlohmann::json handle_set_secret(const nlohmann::json& body);
+    nlohmann::json handle_toggle_secret(const nlohmann::json& body);
+    nlohmann::json handle_delete_secret(const nlohmann::json& body);
     nlohmann::json handle_post_workspace(const nlohmann::json& body);
     nlohmann::json handle_browse_workspace(const nlohmann::json& body);
     nlohmann::json handle_workspace_tree(const std::string& rel_path);
@@ -177,6 +185,7 @@ private:
     UserSettings settings_;
     std::filesystem::path user_config_path_;
     std::filesystem::path static_shell_dir_;
+    SecretVault vault_;
     httplib::Server server_;
     std::mutex state_mu_;
     BridgeSessionState session_{};

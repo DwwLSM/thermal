@@ -25,6 +25,11 @@ struct ProviderProfile final {
 
 struct PermissionsSettings final {
     std::vector<std::string> executing_allowlist;
+    std::vector<std::string> deny_patterns;
+    std::vector<std::string> ask_patterns;
+    ExecutionMode execution_mode{ExecutionMode::WorkspaceWrite};
+    bool strict_mode{false};
+    bool allow_network{false};
     int max_iterations{24};
     int max_plan_rejections{3};
     bool auto_rollback{true};

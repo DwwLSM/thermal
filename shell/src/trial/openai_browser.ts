@@ -168,6 +168,11 @@ export function defaultTrialSettings(): BrowserTrialSettings {
     planner_tier: "L2",
     permissions: {
       executing_allowlist: ["node", "npm test", "test", "check", "git status", "git diff", "ls"],
+      deny_patterns: [],
+      ask_patterns: [],
+      execution_mode: "workspace-write",
+      strict_mode: false,
+      allow_network: false,
       max_iterations: 24,
       max_plan_rejections: 3,
       auto_rollback: true,
@@ -259,6 +264,19 @@ export function loadTrialSettings(): BrowserTrialSettings {
           parsed.permissions!.executing_allowlist.length > 0
             ? parsed.permissions!.executing_allowlist.map(String)
             : [...fallback.permissions.executing_allowlist],
+        deny_patterns: Array.isArray(parsed.permissions?.deny_patterns)
+          ? parsed.permissions!.deny_patterns.map(String)
+          : [],
+        ask_patterns: Array.isArray(parsed.permissions?.ask_patterns)
+          ? parsed.permissions!.ask_patterns.map(String)
+          : [],
+        execution_mode:
+          parsed.permissions?.execution_mode === "read-only" ||
+          parsed.permissions?.execution_mode === "danger-full-access"
+            ? parsed.permissions.execution_mode
+            : "workspace-write",
+        strict_mode: Boolean(parsed.permissions?.strict_mode),
+        allow_network: Boolean(parsed.permissions?.allow_network),
         max_iterations: Number(parsed.permissions?.max_iterations) || fallback.permissions.max_iterations,
         max_plan_rejections:
           Number(parsed.permissions?.max_plan_rejections) || fallback.permissions.max_plan_rejections,
@@ -380,6 +398,18 @@ export function toMaskedUserConfig(
     permissions: {
       ...s.permissions,
       executing_allowlist: [...s.permissions.executing_allowlist],
+      deny_patterns: [...(s.permissions.deny_patterns ?? [])],
+      ask_patterns: [...(s.permissions.ask_patterns ?? [])],
+    },
+    sandbox: {
+      level: "partial",
+      backend: "browser-web-worker",
+      os: "browser",
+      process_tree_kill: true,
+      env_scrubbing: true,
+      network_isolated: false,
+      filesystem_confined: true,
+      detail: "Browser sandboxed Web Worker + VFS/FileSystemAccess isolation + IndexedDB Web Crypto vault",
     },
     planner_tier: s.planner_tier,
     workspace_path: workspacePath,

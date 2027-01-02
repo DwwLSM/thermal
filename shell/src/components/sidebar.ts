@@ -14,8 +14,18 @@ export function renderSidebar(params: {
   config: MaskedUserConfig | null;
   sessions: SessionSummary[];
   activeSessionId: string;
+  authorizedSecretCount?: number;
+  totalSecretCount?: number;
 }): string {
-  const { collapsed, workspace, config, sessions, activeSessionId } = params;
+  const {
+    collapsed,
+    workspace,
+    config,
+    sessions,
+    activeSessionId,
+    authorizedSecretCount = 0,
+    totalSecretCount = 0,
+  } = params;
   const wsPath = workspace?.path || config?.workspace_path || "";
   const wsName = repoBaseName(wsPath);
   const recents = Array.from(new Set([wsPath, ...(config?.recent_workspaces ?? [])].filter(Boolean)));
@@ -66,7 +76,7 @@ export function renderSidebar(params: {
         <div class="brand">
           <div class="brand-mark">T</div>
           <span>Thermal</span>
-          <span class="brand-ver">0.2</span>
+          <span class="brand-ver">0.3</span>
         </div>
         <button type="button" class="icon-btn" id="btn-collapse-sidebar" title="Collapse Sidebar (Ctrl+B)">◧</button>
       </div>
@@ -99,7 +109,16 @@ export function renderSidebar(params: {
       <div class="sessions-list">${sessionItems}</div>
 
       <div class="sidebar-bottom">
-        <button type="button" class="sidebar-footer-btn" id="btn-open-settings">
+        <button type="button" class="sidebar-footer-btn" id="btn-open-keys" title="Keys & Secret Vault">
+          <span>🔑</span>
+          <span>Keys</span>
+          ${
+            totalSecretCount > 0
+              ? `<span class="keys-count-badge" title="${authorizedSecretCount} enabled for session">${authorizedSecretCount}/${totalSecretCount}</span>`
+              : ""
+          }
+        </button>
+        <button type="button" class="sidebar-footer-btn" id="btn-open-settings" title="Settings">
           <span>⚙</span>
           <span>Settings</span>
         </button>

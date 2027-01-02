@@ -1,11 +1,14 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -13,6 +16,7 @@
 #include "thermal/config.hpp"
 #include "thermal/phase.hpp"
 #include "thermal/sandbox.hpp"
+#include "thermal/secret_vault.hpp"
 #include "thermal/tier.hpp"
 #include "thermal/tool_contract.hpp"
 
@@ -27,6 +31,12 @@ struct FileObservation final {
 // Computes hex-encoded SHA-256 using OpenSSL EVP.
 std::string sha256_hex(std::string_view data);
 
+// Anti-self-escalation path guard: blocks writes to .git/hooks, .git/*, .thermal/*,
+// and host config / secret locations even in workspace-write mode.
+[[nodiscard]] bool is_anti_self_escalation_path(
+    const std::string& norm_rel,
+    const std::filesystem::path& abs_path = {});
+
 class AtomicToolRuntime final {
 public:
     AtomicToolRuntime(
@@ -35,6 +45,10 @@ public:
         ICommandRunner& command_runner);
 
     void set_approved_allowlist(const std::vector<std::string>& allowlist);
+    void set_secret_context(
+        std::vector<std::pair<std::string, std::string>> authorized_env,
+        std::shared_ptr<SecretRedactor> redactor);
+    void set_cancel_flag(std::atomic<bool>* cancel_flag) noexcept { cancel_flag_ = cancel_flag; }
     [[nodiscard]] const std::set<std::string>& approved_allowlist() const noexcept {
         return approved_allowlist_;
     }
@@ -118,6 +132,9 @@ private:
     ICommandRunner& command_runner_;
     std::set<std::string> approved_allowlist_;
     std::unordered_map<std::string, FileObservation> observations_;
+    std::vector<std::pair<std::string, std::string>> authorized_env_;
+    std::shared_ptr<SecretRedactor> redactor_;
+    std::atomic<bool>* cancel_flag_{nullptr};
 };
 
 }  // namespace thermal

@@ -120,6 +120,22 @@ RunConfig RunConfig::from_json(const nlohmann::json& j) {
         if (cp.contains("max_output_bytes")) {
             cfg.command_policy.max_output_bytes = cp["max_output_bytes"].get<std::size_t>();
         }
+        if (cp.contains("execution_mode") && cp["execution_mode"].is_string()) {
+            cfg.command_policy.execution_mode =
+                parse_execution_mode(cp["execution_mode"].get<std::string>());
+        }
+        if (cp.contains("strict_mode") && cp["strict_mode"].is_boolean()) {
+            cfg.command_policy.strict_mode = cp["strict_mode"].get<bool>();
+        }
+        if (cp.contains("allow_network") && cp["allow_network"].is_boolean()) {
+            cfg.command_policy.allow_network = cp["allow_network"].get<bool>();
+        }
+        if (cp.contains("deny_patterns") && cp["deny_patterns"].is_array()) {
+            cfg.command_policy.deny_patterns = cp["deny_patterns"].get<std::vector<std::string>>();
+        }
+        if (cp.contains("ask_patterns") && cp["ask_patterns"].is_array()) {
+            cfg.command_policy.ask_patterns = cp["ask_patterns"].get<std::vector<std::string>>();
+        }
     }
     if (j.contains("enable_git_snapshot") && j["enable_git_snapshot"].is_boolean()) {
         cfg.enable_git_snapshot = j["enable_git_snapshot"].get<bool>();
@@ -162,6 +178,11 @@ nlohmann::json RunConfig::to_json() const {
              {"executing_allowlist", command_policy.executing_allowlist},
              {"default_timeout_ms", command_policy.default_timeout_ms},
              {"max_output_bytes", command_policy.max_output_bytes},
+             {"execution_mode", std::string(to_string(command_policy.execution_mode))},
+             {"strict_mode", command_policy.strict_mode},
+             {"allow_network", command_policy.allow_network},
+             {"deny_patterns", command_policy.deny_patterns},
+             {"ask_patterns", command_policy.ask_patterns},
          }},
         {"enable_git_snapshot", enable_git_snapshot},
         {"mock_mode", mock_mode},

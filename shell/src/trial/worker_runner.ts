@@ -10,7 +10,7 @@ export interface BrowserCommandResult {
   rejection_reason?: string;
 }
 
-const FORBIDDEN_META = /[;|&`><\r\n]|\$\(/;
+const FORBIDDEN_META = /[;|&`><\r\n^]|\$\(|%[A-Za-z0-9_~:]+%/;
 
 export function isBrowserCommandAllowed(command: string, allowlist: string[]): boolean {
   const trimmed = command.trim();
@@ -29,9 +29,10 @@ export function isBrowserCommandAllowed(command: string, allowlist: string[]): b
 // provides assert + console capture, and returns exact exit_code (0 or 1).
 const WORKER_HARNESS_SOURCE = `
 self.onmessage = function(ev) {
-  const { entryPath, files, syntaxOnly } = ev.data;
+  const { entryPath, files, syntaxOnly, authorizedEnv } = ev.data;
   const stdout = [];
   const stderr = [];
+  const processObj = { env: Object.assign({}, authorizedEnv || {}) };
   const fmt = (args) => args.map((a) => {
     if (typeof a === "string") return a;
     try { return JSON.stringify(a); } catch { return String(a); }
@@ -139,8 +140,8 @@ self.onmessage = function(ev) {
     cache[modPath] = mod;
     const transformed = transpileEsmToCjs(files[modPath]);
     const localRequire = (spec) => runModule(resolveModulePath(modPath, spec));
-    const fn = new Function("require", "module", "exports", "console", "assert", transformed);
-    fn(localRequire, mod, mod.exports, customConsole, assertFn);
+    const fn = new Function("require", "module", "exports", "console", "assert", "process", transformed);
+    fn(localRequire, mod, mod.exports, customConsole, assertFn, processObj);
     return mod.exports;
   }
 
@@ -171,7 +172,8 @@ async function runJsInWorker(
   entryPath: string,
   files: Map<string, string>,
   timeoutMs: number,
-  syntaxOnly = false
+  syntaxOnly = false,
+  authorizedEnv: Record<string, string> = {}
 ): Promise<{ exit_code: number; timed_out: boolean; stdout: string; stderr: string }> {
   const blob = new Blob([WORKER_HARNESS_SOURCE], { type: "application/javascript" });
   const url = URL.createObjectURL(blob);
@@ -225,7 +227,7 @@ async function runJsInWorker(
       });
     };
 
-    worker.postMessage({ entryPath, files: fileObj, syntaxOnly });
+    worker.postMessage({ entryPath, files: fileObj, syntaxOnly, authorizedEnv });
   });
 }
 
@@ -234,7 +236,8 @@ export async function runBrowserCommand(
   allowlist: string[],
   vfs: VirtualWorkspace,
   timeoutMs = 4000,
-  maxOutputBytes = 8192
+  maxOutputBytes = 8192,
+  authorizedEnv: Record<string, string> = {}
 ): Promise<BrowserCommandResult> {
   const started = performance.now();
   const trimmed = command.trim();
@@ -344,7 +347,7 @@ export async function runBrowserCommand(
     };
   }
 
-  const res = await runJsInWorker(entry, vfs.snapshotAll(), timeoutMs, false);
+  const res = await runJsInWorker(entry, vfs.snapshotAll(), timeoutMs, false, authorizedEnv);
   return {
     allowed: true,
     exit_code: res.exit_code,

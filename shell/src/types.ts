@@ -155,8 +155,53 @@ export interface MaskedProviderProfile {
   compat: EndpointCompat;
 }
 
+export type ExecutionMode = "read-only" | "workspace-write" | "danger-full-access";
+
+export type IsolationLevel = "full" | "partial" | "none";
+
+export interface SandboxCapabilities {
+  level: IsolationLevel;
+  backend: string;
+  os: string;
+  process_tree_kill: boolean;
+  env_scrubbing: boolean;
+  network_isolated: boolean;
+  filesystem_confined: boolean;
+  detail: string;
+}
+
+export interface SandboxInfoReply {
+  ok: boolean;
+  capabilities: SandboxCapabilities;
+  mode: ExecutionMode;
+  strict_mode: boolean;
+  allow_network: boolean;
+  error?: string;
+}
+
+export interface SecretMetadata {
+  name: string;
+  masked_preview: string;
+  enabled: boolean;
+  updated_at: string;
+  storage_backend?: string;
+}
+
+export interface SecretsReply {
+  ok: boolean;
+  backend?: string;
+  secrets?: SecretMetadata[];
+  session_only?: boolean;
+  error?: string;
+}
+
 export interface PermissionsConfig {
   executing_allowlist: string[];
+  deny_patterns?: string[];
+  ask_patterns?: string[];
+  execution_mode?: ExecutionMode;
+  strict_mode?: boolean;
+  allow_network?: boolean;
   max_iterations: number;
   max_plan_rejections: number;
   auto_rollback: boolean;
@@ -172,6 +217,7 @@ export interface MaskedUserConfig {
   l1_provider_id?: string;
   l2_provider_id?: string;
   permissions?: PermissionsConfig;
+  sandbox?: SandboxCapabilities;
   planner_tier: "L1" | "L2";
   workspace_path: string;
   recent_workspaces: string[];

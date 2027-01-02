@@ -6,6 +6,8 @@
 #include <regex>
 #include <sstream>
 
+#include "thermal/tools.hpp"
+
 namespace thermal {
 
 namespace {
@@ -244,6 +246,9 @@ PreFilterResult PlanPreFilter::evaluate(const std::string& plan_markdown) const 
         }
         if (raw_path == "plan.md") {
             result.errors.push_back("Allowlist MUST NOT include plan.md");
+        }
+        if (is_anti_self_escalation_path(raw_path, resolved->second)) {
+            result.errors.push_back("Allowlist MUST NOT include protected security path: " + raw_path);
         }
     }
 

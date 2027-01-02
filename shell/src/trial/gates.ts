@@ -1,6 +1,18 @@
-import type { EscalationReport, IntentAuditState, PreFilterState } from "../types";
+import type { EscalationReport, ExecutionMode, IntentAuditState, PreFilterState } from "../types";
 import { computeFileUnifiedDiff, normalizeVfsPath, VirtualWorkspace } from "./vfs";
 import { runBrowserCommand } from "./worker_runner";
+
+export function isProtectedSecurityPath(normPath: string): boolean {
+  const lower = normPath.toLowerCase();
+  return (
+    lower === ".git" ||
+    lower.startsWith(".git/") ||
+    lower.includes("/.git/") ||
+    lower === ".thermal" ||
+    lower.startsWith(".thermal/") ||
+    lower.includes("/.thermal/")
+  );
+}
 
 export interface ToolResult {
   ok: boolean;
@@ -123,6 +135,10 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
       errors.push("Allowlist cannot include plan.md (use update_plan under L2)");
       continue;
     }
+    if (isProtectedSecurityPath(norm)) {
+      errors.push(`Allowlist cannot include protected security path: ${norm}`);
+      continue;
+    }
     allowlist.push(norm);
   }
   if (allowlist.length === 0) {
@@ -239,6 +255,11 @@ export class BrowserToolRuntime {
   private readonly observations = new Map<string, FileObservation>();
   private allowlist = new Set<string>();
   private customExecutingAllowlist: string[] | null = null;
+  private denyPatterns: string[] = [];
+  private askPatterns: string[] = [];
+  private executionMode: ExecutionMode = "workspace-write";
+  private envProvider: (() => Promise<Record<string, string>>) | null = null;
+  private redactor: ((text: string) => string) | null = null;
 
   constructor(vfs: VirtualWorkspace) {
     this.vfs = vfs;
@@ -253,11 +274,29 @@ export class BrowserToolRuntime {
     this.customExecutingAllowlist = cmds.length > 0 ? [...cmds] : null;
   }
 
+  setPolicy(opts: {
+    mode?: ExecutionMode;
+    denyPatterns?: string[];
+    askPatterns?: string[];
+  }): void {
+    if (opts.mode) this.executionMode = opts.mode;
+    if (opts.denyPatterns) this.denyPatterns = [...opts.denyPatterns];
+    if (opts.askPatterns) this.askPatterns = [...opts.askPatterns];
+  }
+
+  setSecretHooks(
+    envProvider: () => Promise<Record<string, string>>,
+    redactor: (text: string) => string
+  ): void {
+    this.envProvider = envProvider;
+    this.redactor = redactor;
+  }
+
   setApprovedAllowlist(paths: string[]): void {
     this.allowlist.clear();
     for (const p of paths) {
       const norm = normalizeVfsPath(p);
-      if (norm) this.allowlist.add(norm);
+      if (norm && !isProtectedSecurityPath(norm)) this.allowlist.add(norm);
     }
   }
 
@@ -409,11 +448,23 @@ export class BrowserToolRuntime {
         error: `edit_file is physically blocked outside Executing phase (current: ${phase})`,
       };
     }
+    if (this.executionMode === "read-only") {
+      return {
+        ok: false,
+        error: "Execution mode 'read-only' forbids file writes via edit_file.",
+      };
+    }
 
     const rawPath = typeof args.path === "string" ? args.path : "";
     const norm = normalizeVfsPath(rawPath);
     if (!norm) {
       return { ok: false, error: `Workspace escape rejected: ${rawPath}` };
+    }
+    if (isProtectedSecurityPath(norm)) {
+      return {
+        ok: false,
+        error: `Anti-self-escalation guard blocked write to protected security path: ${norm}`,
+      };
     }
     if (norm === "proposal.md") {
       return { ok: false, error: "Write rejected: proposal.md is Intent-protected and immutable." };
@@ -518,26 +569,40 @@ export class BrowserToolRuntime {
     if (!command.trim()) {
       return { ok: false, error: "run_cmd requires non-empty 'command'" };
     }
+    const trimmed = command.trim();
+    const matchesPrefix = (rule: string) => {
+      const r = rule.trim();
+      return r.length > 0 && (trimmed === r || (trimmed.startsWith(r) && /\s/.test(trimmed[r.length] ?? "")));
+    };
+    if (this.denyPatterns.some(matchesPrefix)) {
+      return { ok: false, error: `Command matched explicit deny rule: ${trimmed}` };
+    }
+    if (this.askPatterns.some(matchesPrefix)) {
+      return { ok: false, error: `Ask rule auto-denied (fail-closed unattended): ${trimmed}` };
+    }
+
     const timeoutMs =
       typeof args.timeout_ms === "number"
         ? Math.min(15000, Math.max(500, Math.floor(args.timeout_ms)))
         : 4000;
     const allowlist =
-      phase === "Planning"
+      phase === "Planning" || this.executionMode === "read-only"
         ? PLANNING_CMD_ALLOWLIST
         : (this.customExecutingAllowlist ?? EXECUTING_CMD_ALLOWLIST);
-    const res = await runBrowserCommand(command, allowlist, this.vfs, timeoutMs, 8192);
+    const authorizedEnv = this.envProvider ? await this.envProvider() : {};
+    const res = await runBrowserCommand(command, allowlist, this.vfs, timeoutMs, 8192, authorizedEnv);
+    const scrub = (s: string) => (this.redactor ? this.redactor(s) : s);
     if (!res.allowed) {
-      return { ok: false, error: res.rejection_reason ?? "Command rejected" };
+      return { ok: false, error: scrub(res.rejection_reason ?? "Command rejected") };
     }
     return {
       ok: true,
       data: {
-        command,
+        command: scrub(command),
         exit_code: res.exit_code,
         timed_out: res.timed_out,
-        stdout: res.stdout,
-        stderr: res.stderr,
+        stdout: scrub(res.stdout),
+        stderr: scrub(res.stderr),
         duration_ms: res.duration_ms,
       },
     };

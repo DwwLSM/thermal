@@ -1,10 +1,12 @@
 import { countDiffStats, renderUnifiedDiff } from "../diff_view";
 import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from "../markdown";
+import type { DetectedSecret } from "../secret_patterns";
 import type {
   EventRecord,
   LayoutMode,
   LocalEngineStatus,
   MaskedUserConfig,
+  SandboxInfoReply,
   SessionState,
   StageMode,
   WebGpuStatus,
@@ -496,6 +498,9 @@ export function renderMainStage(params: {
   isTrial: boolean;
   webGpuStatus?: WebGpuStatus | null;
   localEngineStatus?: LocalEngineStatus | null;
+  sandboxInfo?: SandboxInfoReply | null;
+  detectedSecret?: DetectedSecret | null;
+  authorizedSecretCount?: number;
 }): string {
   const {
     sidebarCollapsed,
@@ -514,6 +519,9 @@ export function renderMainStage(params: {
     isTrial,
     webGpuStatus,
     localEngineStatus,
+    sandboxInfo,
+    detectedSecret,
+    authorizedSecretCount = 0,
   } = params;
 
   const phase = state?.phase ?? "Idle";
@@ -595,6 +603,27 @@ export function renderMainStage(params: {
   const totalTok = (state?.telemetry?.tokens_in ?? 0) + (state?.telemetry?.tokens_out ?? 0);
   const tokLabel = totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k tok` : `${totalTok} tok`;
 
+  const sbLevel = sandboxInfo?.capabilities?.level ?? config?.sandbox?.level ?? "partial";
+  const sbMode = sandboxInfo?.mode ?? config?.permissions?.execution_mode ?? "workspace-write";
+  const sbStrict = sandboxInfo?.strict_mode ?? Boolean(config?.permissions?.strict_mode);
+  const sbBackend = sandboxInfo?.capabilities?.backend ?? config?.sandbox?.backend ?? "";
+  const sbTooltip =
+    `${sbMode}${sbStrict ? " · strict" : ""} · OS isolation: ${sbLevel}` +
+    (sbBackend ? ` (${sbBackend})` : "") +
+    (sandboxInfo?.capabilities?.detail ? ` — ${sandboxInfo.capabilities.detail}` : "");
+
+  const pasteGuardHtml = detectedSecret
+    ? `<div class="paste-guard-banner" id="paste-guard-banner">
+        <div class="paste-guard-text">
+          <strong>Secret detected</strong> (<code>${escapeHtml(detectedSecret.maskedPreview)}</code>) — keep it out of chat &amp; logs by moving it to <strong>Keys</strong> as <code>$${escapeHtml(detectedSecret.suggestedName)}</code>.
+        </div>
+        <div class="paste-guard-actions">
+          <button type="button" class="btn btn-emerald btn-sm" id="btn-paste-guard-move">Move to Keys &amp; Replace</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-paste-guard-dismiss">Dismiss</button>
+        </div>
+      </div>`
+    : "";
+
   return `
     <main class="main-stage">
       <header class="topbar">
@@ -615,6 +644,23 @@ export function renderMainStage(params: {
         </div>
 
         <div class="topbar-right">
+          <button
+            type="button"
+            class="sandbox-pill ${escapeHtml(sbLevel)}"
+            id="btn-topbar-sandbox"
+            title="${escapeHtml(sbTooltip)}"
+          >
+            <span class="phase-dot ${sbLevel === "full" ? "success" : sbLevel === "partial" ? "warn" : "error"}"></span>
+            <span>${escapeHtml(sbMode)}${sbStrict ? " · strict" : ""} · ${escapeHtml(sbLevel)}</span>
+          </button>
+          <button
+            type="button"
+            class="pill-btn"
+            id="btn-topbar-keys"
+            title="Keys & Secret Vault"
+          >
+            🔑 Keys${authorizedSecretCount > 0 ? ` (${authorizedSecretCount})` : ""}
+          </button>
           ${
             isTrial
               ? localEngineStatus?.connected
@@ -642,6 +688,7 @@ export function renderMainStage(params: {
       </div>
 
       <div class="composer-wrap">
+        ${pasteGuardHtml}
         <div class="composer-box">
           ${popoverHtml}
           <textarea

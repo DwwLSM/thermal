@@ -337,6 +337,31 @@ UserSettings UserSettings::from_storage_json(const nlohmann::json& j) {
                 }
             }
         }
+        if (perm.contains("deny_patterns") && perm["deny_patterns"].is_array()) {
+            s.permissions.deny_patterns.clear();
+            for (const auto& item : perm["deny_patterns"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    s.permissions.deny_patterns.push_back(item.get<std::string>());
+                }
+            }
+        }
+        if (perm.contains("ask_patterns") && perm["ask_patterns"].is_array()) {
+            s.permissions.ask_patterns.clear();
+            for (const auto& item : perm["ask_patterns"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    s.permissions.ask_patterns.push_back(item.get<std::string>());
+                }
+            }
+        }
+        if (perm.contains("execution_mode") && perm["execution_mode"].is_string()) {
+            s.permissions.execution_mode = parse_execution_mode(perm["execution_mode"].get<std::string>());
+        }
+        if (perm.contains("strict_mode") && perm["strict_mode"].is_boolean()) {
+            s.permissions.strict_mode = perm["strict_mode"].get<bool>();
+        }
+        if (perm.contains("allow_network") && perm["allow_network"].is_boolean()) {
+            s.permissions.allow_network = perm["allow_network"].get<bool>();
+        }
         if (perm.contains("max_iterations") && perm["max_iterations"].is_number_integer()) {
             s.permissions.max_iterations = std::clamp(perm["max_iterations"].get<int>(), 2, 200);
         }
@@ -384,6 +409,11 @@ nlohmann::json UserSettings::to_storage_json() const {
         {"permissions",
          {
              {"executing_allowlist", permissions.executing_allowlist},
+             {"deny_patterns", permissions.deny_patterns},
+             {"ask_patterns", permissions.ask_patterns},
+             {"execution_mode", std::string(to_string(permissions.execution_mode))},
+             {"strict_mode", permissions.strict_mode},
+             {"allow_network", permissions.allow_network},
              {"max_iterations", permissions.max_iterations},
              {"max_plan_rejections", permissions.max_plan_rejections},
              {"auto_rollback", permissions.auto_rollback},
@@ -412,6 +442,11 @@ nlohmann::json UserSettings::to_masked_json() const {
         {"permissions",
          {
              {"executing_allowlist", permissions.executing_allowlist},
+             {"deny_patterns", permissions.deny_patterns},
+             {"ask_patterns", permissions.ask_patterns},
+             {"execution_mode", std::string(to_string(permissions.execution_mode))},
+             {"strict_mode", permissions.strict_mode},
+             {"allow_network", permissions.allow_network},
              {"max_iterations", permissions.max_iterations},
              {"max_plan_rejections", permissions.max_plan_rejections},
              {"auto_rollback", permissions.auto_rollback},
@@ -420,6 +455,7 @@ nlohmann::json UserSettings::to_masked_json() const {
         {"workspace_path", workspace_path},
         {"recent_workspaces", recent_workspaces},
         {"mock_mode", mock_mode},
+        {"sandbox", probe_os_sandbox_capabilities().to_json()},
     };
 }
 
@@ -556,6 +592,31 @@ void UserSettings::apply_update_json(const nlohmann::json& j) {
                 }
             }
         }
+        if (perm.contains("deny_patterns") && perm["deny_patterns"].is_array()) {
+            permissions.deny_patterns.clear();
+            for (const auto& item : perm["deny_patterns"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    permissions.deny_patterns.push_back(item.get<std::string>());
+                }
+            }
+        }
+        if (perm.contains("ask_patterns") && perm["ask_patterns"].is_array()) {
+            permissions.ask_patterns.clear();
+            for (const auto& item : perm["ask_patterns"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    permissions.ask_patterns.push_back(item.get<std::string>());
+                }
+            }
+        }
+        if (perm.contains("execution_mode") && perm["execution_mode"].is_string()) {
+            permissions.execution_mode = parse_execution_mode(perm["execution_mode"].get<std::string>());
+        }
+        if (perm.contains("strict_mode") && perm["strict_mode"].is_boolean()) {
+            permissions.strict_mode = perm["strict_mode"].get<bool>();
+        }
+        if (perm.contains("allow_network") && perm["allow_network"].is_boolean()) {
+            permissions.allow_network = perm["allow_network"].get<bool>();
+        }
         if (perm.contains("max_iterations") && perm["max_iterations"].is_number_integer()) {
             permissions.max_iterations = std::clamp(perm["max_iterations"].get<int>(), 2, 200);
         }
@@ -636,6 +697,11 @@ RunConfig UserSettings::to_run_config(const RunConfig& base) const {
     if (!permissions.executing_allowlist.empty()) {
         cfg.command_policy.executing_allowlist = permissions.executing_allowlist;
     }
+    cfg.command_policy.deny_patterns = permissions.deny_patterns;
+    cfg.command_policy.ask_patterns = permissions.ask_patterns;
+    cfg.command_policy.execution_mode = permissions.execution_mode;
+    cfg.command_policy.strict_mode = permissions.strict_mode;
+    cfg.command_policy.allow_network = permissions.allow_network;
     if (!workspace_path.empty() && std::filesystem::exists(workspace_path)) {
         cfg.workspace_root = std::filesystem::weakly_canonical(workspace_path);
     }

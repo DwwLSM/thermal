@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "thermal/sandbox.hpp"
 #include "thermal/tier.hpp"
 
 namespace thermal {
@@ -58,6 +59,11 @@ struct CommandPolicyConfig final {
     };
     int default_timeout_ms = 30000;
     std::size_t max_output_bytes = 32768;
+    ExecutionMode execution_mode = ExecutionMode::WorkspaceWrite;
+    bool strict_mode = false;
+    bool allow_network = false;
+    std::vector<std::string> deny_patterns{};
+    std::vector<std::string> ask_patterns{};
 };
 
 struct RunConfig final {
