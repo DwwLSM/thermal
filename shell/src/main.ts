@@ -413,6 +413,7 @@ class ThermalWorkbenchApp {
       ev.type === "template_instantiated" ||
       ev.type === "run_finished" ||
       ev.type === "circuit_breaker_halt" ||
+      ev.type === "session_meta" ||
       ev.type === "git_rollback"
     ) {
       void this.syncStateAndSessions();

@@ -1365,6 +1365,8 @@ export class BrowserTrialBackend implements ThermalBackend {
         });
 
         if (!res.ok) {
+          this.busy = false;
+          this.statusMessage = `Phase: ${this.phase}`;
           this.emit("intent", "intent_chat_error", {
             http_status: res.http_status,
             error: res.error,
@@ -1410,6 +1412,8 @@ export class BrowserTrialBackend implements ThermalBackend {
           });
         }
 
+        this.busy = false;
+        this.statusMessage = `Phase: ${this.phase}`;
         this.emit("intent", "intent_chat_turn", {
           proposal_updated: proposalUpdated,
           template_saved: templateSaved ?? "",
@@ -1514,6 +1518,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           this.phase === "IntentAudit"
             ? "Plan verified — ready to approve"
             : `Phase: ${this.phase}`;
+        this.emit("execution", "session_meta", { busy: false, phase: this.phase });
         await this.persistCurrentSession();
       }
     };
@@ -1831,6 +1836,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       } finally {
         this.busy = false;
         this.statusMessage = `Phase: ${this.phase}`;
+        this.emit("execution", "session_meta", { busy: false, phase: this.phase });
         await this.persistCurrentSession();
       }
     };
@@ -1996,6 +2002,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       } finally {
         this.busy = false;
         this.statusMessage = `Phase: ${this.phase}`;
+        this.emit("execution", "session_meta", { busy: false, phase: this.phase });
         await this.persistCurrentSession();
       }
     };
