@@ -245,6 +245,7 @@ export const EXECUTING_CMD_ALLOWLIST = [
   "npm test",
   "test",
   "check",
+  "php",
   "git status",
   "git diff",
   "ls",

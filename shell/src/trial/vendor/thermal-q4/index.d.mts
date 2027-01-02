@@ -94,6 +94,7 @@ export interface Q4LoadOptions {
   cacheDirName?: string;
   executionMode?: "AUTO" | "UMA_RESIDENT" | "DISCRETE_VRAM_LRU" | "LOW_MEM_STREAM";
   expertCacheMiB?: number | null;
+  hostRamCacheMiB?: number | null;
   expertSourceMode?: "opfs" | "http" | null;
   useOpfs?: boolean;
   verifyOpfsShards?: boolean;

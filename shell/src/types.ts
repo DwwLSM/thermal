@@ -4,7 +4,7 @@ export type LayoutMode = "single" | "split" | "drawer";
 
 export type StageMode = "intent" | "execution";
 
-export type InspectorTab = "files" | "docs" | "trajectory";
+export type InspectorTab = "files" | "docs" | "trajectory" | "preview";
 
 export interface EventRecord {
   seq: number;
@@ -299,5 +299,18 @@ export interface LocalEngineStatus {
   connected: boolean;
   url: string;
   version?: string;
+  error?: string;
+}
+
+export interface PhpPreviewStatus {
+  ready: boolean;
+  loading: boolean;
+  url: string;
+  status: number;
+  title: string;
+  phpErrorCount: number;
+  consoleErrorCount: number;
+  sqlCount: number;
+  embedUrl: string;
   error?: string;
 }

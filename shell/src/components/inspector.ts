@@ -3,6 +3,7 @@ import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from
 import type {
   EventRecord,
   InspectorTab,
+  PhpPreviewStatus,
   SessionState,
   WorkspaceGitReply,
   WorkspaceTreeEntry,
@@ -67,8 +68,9 @@ export function renderInspectorDrawer(params: {
   state: SessionState | null;
   events: EventRecord[];
   isTrial: boolean;
+  phpPreviewStatus?: PhpPreviewStatus | null;
 }): string {
-  const { insp, state, events, isTrial } = params;
+  const { insp, state, events, isTrial, phpPreviewStatus } = params;
   const cls = insp.open ? "inspector" : "inspector collapsed";
 
   let bodyHtml = "";
@@ -158,6 +160,43 @@ export function renderInspectorDrawer(params: {
       </div>
       <div class="docs-content">${contentHtml}</div>
     `;
+  } else if (isTrial && insp.tab === "preview") {
+    const pv = phpPreviewStatus;
+    const urlVal = pv?.url || "/index.php";
+    const statusCode = pv?.status ? String(pv.status) : "—";
+    const phpErrs = pv?.phpErrorCount ?? 0;
+    const jsErrs = pv?.consoleErrorCount ?? 0;
+    const sqlCount = pv?.sqlCount ?? 0;
+    bodyHtml = `
+      <div class="files-toolbar" style="flex-wrap:wrap;gap:6px">
+        <form id="form-php-preview-url" style="display:flex;gap:4px;flex:1 1 180px;min-width:0">
+          <input
+            type="text"
+            id="input-php-preview-url"
+            value="${escapeHtml(urlVal)}"
+            spellcheck="false"
+            style="flex:1;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elev);color:var(--text);font-family:var(--font-mono);font-size:12px"
+          />
+          <button type="submit" class="pill-btn active" id="btn-php-preview-go" title="Sync VFS and open URL">Go</button>
+        </form>
+        <div style="display:flex;gap:4px;align-items:center">
+          <button type="button" class="pill-btn" id="btn-php-preview-lint" title="Run php -l syntax check">Lint</button>
+          <button type="button" class="pill-btn" id="btn-php-preview-reset-db" title="Reset SQLite DB">Reset DB</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">
+        <span>HTTP ${escapeHtml(statusCode)}</span>
+        <span style="color:${phpErrs > 0 ? "var(--red)" : "var(--green)"}">PHP Err: ${phpErrs}</span>
+        <span style="color:${jsErrs > 0 ? "var(--red)" : "var(--green)"}">JS Err: ${jsErrs}</span>
+        <span>SQL: ${sqlCount}</span>
+      </div>
+      ${
+        pv?.error
+          ? `<div style="padding:10px;color:var(--red);font-size:12px;border-bottom:1px solid var(--border)">${escapeHtml(pv.error)}</div>`
+          : ""
+      }
+      <div id="php-preview-host" style="flex:1 1 auto;min-height:360px;position:relative;background:#0b1020"></div>
+    `;
   } else {
     // Trajectory tab — ALL raw telemetry & turn-by-turn inspection lives strictly here
     const tel = state?.telemetry;
@@ -222,6 +261,11 @@ export function renderInspectorDrawer(params: {
           <button type="button" class="insp-tab ${insp.tab === "files" ? "active" : ""}" data-insp-tab="files">Files</button>
           <button type="button" class="insp-tab ${insp.tab === "docs" ? "active" : ""}" data-insp-tab="docs">Docs</button>
           <button type="button" class="insp-tab ${insp.tab === "trajectory" ? "active" : ""}" data-insp-tab="trajectory">Trajectory</button>
+          ${
+            isTrial
+              ? `<button type="button" class="insp-tab ${insp.tab === "preview" ? "active" : ""}" data-insp-tab="preview">Preview</button>`
+              : ""
+          }
         </div>
         <button type="button" class="icon-btn" id="btn-close-inspector" title="Close Inspector">✕</button>
       </div>

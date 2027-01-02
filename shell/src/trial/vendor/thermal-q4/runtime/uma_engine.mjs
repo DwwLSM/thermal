@@ -4,6 +4,7 @@
 // Zero createBuffer() / createBindGroup() allocations occur during token generation.
 
 import { OpfsRingShardLoader } from './opfs_ring_loader.mjs';
+import { HostRamExpertCache } from './host_ram_cache.mjs';
 
 const BLOCK_ELEMS = { FP16: 1, Q8_0: 32, Q4_0: 32, Q3_K: 256, Q2_K: 256, IQ2_M: 256 };
 const MAX_BATCH = 4; // Supports B = 1 + K with K in {0, 1, 2, 3}
@@ -43,6 +44,436 @@ function packU32F32(items) {
     else dv.setUint32(i * 4, it >>> 0, true);
   }
   return new Uint8Array(ab);
+}
+
+// K-parallel swizzle-16 quantized GEMV (Q8_0 / Q4_0) & wide 128-thread FP16 GEMV for discrete GPUs.
+// Splits K-blocks across K_SPLIT=16 threads per row (workgroup_size(16, 16) = 256 threads = 8 warps),
+// saturating all SMs on low/medium-row matrices (32..8192 rows) while keeping coalesced 16-lane tile loads
+// and identical deterministic reduction across B=1..4 (bit-exact K=0 vs K=3).
+function makeQ8KSplitWgsl(B, K_SPLIT = 16) {
+  return `
+struct GemvParams {
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> params: GemvParams;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(0) @binding(2) var<storage, read> x_vec: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+fn load_u16_weights(u16_idx: u32) -> u32 {
+    let w = weights[u16_idx >> 1u];
+    return (w >> ((u16_idx & 1u) * 16u)) & 0xFFFFu;
+}
+fn fma_dot4(a: vec4<f32>, b: vec4<f32>, acc: f32) -> f32 {
+    return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
+}
+const SWIZZLE_LANES: u32 = 16u;
+const U16_PER_BLK: u32 = 17u;
+const K_SPLIT: u32 = ${K_SPLIT}u;
+var<workgroup> wg_acc: array<vec4<f32>, ${16 * K_SPLIT}u>;
+
+@compute @workgroup_size(16u, ${K_SPLIT}u)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let ks = lid.y;
+    let tile = wid.x;
+    let row = tile * SWIZZLE_LANES + lane;
+    let is_active = row < params.rows;
+    let nb = params.blocks_per_row;
+    let x_stride_v4 = params.cols / 4u;
+    let tile_lanes = min(SWIZZLE_LANES, params.rows - tile * SWIZZLE_LANES);
+    let tile_base_u16 = tile * SWIZZLE_LANES * nb * U16_PER_BLK;
+
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (is_active) {
+        let blocks_per_split = (nb + K_SPLIT - 1u) / K_SPLIT;
+        let b_start = ks * blocks_per_split;
+        let b_end = min(nb, b_start + blocks_per_split);
+        for (var b: u32 = b_start; b < b_end; b = b + 1u) {
+            let h_d = load_u16_weights(tile_base_u16 + b * U16_PER_BLK * tile_lanes + lane);
+            let d = unpack2x16float(h_d).x;
+            let x_blk_v4 = b * 8u;
+            var sq = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            for (var g: u32 = 0u; g < 8u; g = g + 1u) {
+                let qb = tile_base_u16 + (b * U16_PER_BLK + 1u + g * 2u) * tile_lanes + lane;
+                let h0 = load_u16_weights(qb);
+                let h1 = load_u16_weights(qb + tile_lanes);
+                let qv = vec4<f32>(
+                    f32((i32((h0 & 0xFFu) << 24u)) >> 24),
+                    f32((i32(((h0 >> 8u) & 0xFFu) << 24u)) >> 24),
+                    f32((i32((h1 & 0xFFu) << 24u)) >> 24),
+                    f32((i32(((h1 >> 8u) & 0xFFu) << 24u)) >> 24));
+                sq.x = fma_dot4(qv, x_vec[0u * x_stride_v4 + x_blk_v4 + g], sq.x);
+                ${B >= 2 ? 'sq.y = fma_dot4(qv, x_vec[1u * x_stride_v4 + x_blk_v4 + g], sq.y);' : ''}
+                ${B >= 3 ? 'sq.z = fma_dot4(qv, x_vec[2u * x_stride_v4 + x_blk_v4 + g], sq.z);' : ''}
+                ${B >= 4 ? 'sq.w = fma_dot4(qv, x_vec[3u * x_stride_v4 + x_blk_v4 + g], sq.w);' : ''}
+            }
+            acc = fma(vec4<f32>(d), sq, acc);
+        }
+    }
+    let idx = ks * 16u + lane;
+    wg_acc[idx] = acc;
+    workgroupBarrier();
+    ${K_SPLIT >= 16 ? 'if (ks < 8u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 128u]; } workgroupBarrier();' : ''}
+    ${K_SPLIT >= 8 ? 'if (ks < 4u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 64u]; } workgroupBarrier();' : ''}
+    ${K_SPLIT >= 4 ? 'if (ks < 2u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 32u]; } workgroupBarrier();' : ''}
+    if (ks == 0u && is_active) {
+        let tot = wg_acc[lane] + wg_acc[lane + 16u];
+        y_out[0u * params.rows + row] = tot.x;
+        ${B >= 2 ? 'y_out[1u * params.rows + row] = tot.y;' : ''}
+        ${B >= 3 ? 'y_out[2u * params.rows + row] = tot.z;' : ''}
+        ${B >= 4 ? 'y_out[3u * params.rows + row] = tot.w;' : ''}
+    }
+}
+`;
+}
+
+function makeQ4KSplitWgsl(B, K_SPLIT = 16) {
+  return `
+struct GemvParams {
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> params: GemvParams;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(0) @binding(2) var<storage, read> x_vec: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+fn load_u16_weights(u16_idx: u32) -> u32 {
+    let w = weights[u16_idx >> 1u];
+    return (w >> ((u16_idx & 1u) * 16u)) & 0xFFFFu;
+}
+fn fma_dot4(a: vec4<f32>, b: vec4<f32>, acc: f32) -> f32 {
+    return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
+}
+fn sum4(v: vec4<f32>) -> f32 { return (v.x + v.y) + (v.z + v.w); }
+const SWIZZLE_LANES: u32 = 16u;
+const U16_PER_BLK: u32 = 9u;
+const K_SPLIT: u32 = ${K_SPLIT}u;
+var<workgroup> wg_acc: array<vec4<f32>, ${16 * K_SPLIT}u>;
+
+@compute @workgroup_size(16u, ${K_SPLIT}u)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let ks = lid.y;
+    let tile = wid.x;
+    let row = tile * SWIZZLE_LANES + lane;
+    let is_active = row < params.rows;
+    let nb = params.blocks_per_row;
+    let x_stride_v4 = params.cols / 4u;
+    let tile_lanes = min(SWIZZLE_LANES, params.rows - tile * SWIZZLE_LANES);
+    let tile_base_u16 = tile * SWIZZLE_LANES * nb * U16_PER_BLK;
+
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (is_active) {
+        let blocks_per_split = (nb + K_SPLIT - 1u) / K_SPLIT;
+        let b_start = ks * blocks_per_split;
+        let b_end = min(nb, b_start + blocks_per_split);
+        for (var b: u32 = b_start; b < b_end; b = b + 1u) {
+            let h_d = load_u16_weights(tile_base_u16 + b * U16_PER_BLK * tile_lanes + lane);
+            let d = unpack2x16float(h_d).x;
+            let x_blk_v4 = b * 8u;
+            var sq = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            var sx = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            for (var g: u32 = 0u; g < 4u; g = g + 1u) {
+                let qb = tile_base_u16 + (b * U16_PER_BLK + 1u + g * 2u) * tile_lanes + lane;
+                let h0 = load_u16_weights(qb);
+                let h1 = load_u16_weights(qb + tile_lanes);
+                let qlo = vec4<f32>(f32(h0 & 0xFu), f32((h0 >> 8u) & 0xFu), f32(h1 & 0xFu), f32((h1 >> 8u) & 0xFu));
+                let qhi = vec4<f32>(f32((h0 >> 4u) & 0xFu), f32((h0 >> 12u) & 0xFu), f32((h1 >> 4u) & 0xFu), f32((h1 >> 12u) & 0xFu));
+                { let xlo = x_vec[0u * x_stride_v4 + x_blk_v4 + g]; let xhi = x_vec[0u * x_stride_v4 + x_blk_v4 + 4u + g]; sq.x = fma_dot4(qhi, xhi, fma_dot4(qlo, xlo, sq.x)); sx.x = sx.x + sum4(xlo + xhi); }
+                ${B >= 2 ? '{ let xlo = x_vec[1u * x_stride_v4 + x_blk_v4 + g]; let xhi = x_vec[1u * x_stride_v4 + x_blk_v4 + 4u + g]; sq.y = fma_dot4(qhi, xhi, fma_dot4(qlo, xlo, sq.y)); sx.y = sx.y + sum4(xlo + xhi); }' : ''}
+                ${B >= 3 ? '{ let xlo = x_vec[2u * x_stride_v4 + x_blk_v4 + g]; let xhi = x_vec[2u * x_stride_v4 + x_blk_v4 + 4u + g]; sq.z = fma_dot4(qhi, xhi, fma_dot4(qlo, xlo, sq.z)); sx.z = sx.z + sum4(xlo + xhi); }' : ''}
+                ${B >= 4 ? '{ let xlo = x_vec[3u * x_stride_v4 + x_blk_v4 + g]; let xhi = x_vec[3u * x_stride_v4 + x_blk_v4 + 4u + g]; sq.w = fma_dot4(qhi, xhi, fma_dot4(qlo, xlo, sq.w)); sx.w = sx.w + sum4(xlo + xhi); }' : ''}
+            }
+            acc = fma(vec4<f32>(d), sq - 8.0 * sx, acc);
+        }
+    }
+    let idx = ks * 16u + lane;
+    wg_acc[idx] = acc;
+    workgroupBarrier();
+    ${K_SPLIT >= 16 ? 'if (ks < 8u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 128u]; } workgroupBarrier();' : ''}
+    ${K_SPLIT >= 8 ? 'if (ks < 4u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 64u]; } workgroupBarrier();' : ''}
+    ${K_SPLIT >= 4 ? 'if (ks < 2u) { wg_acc[idx] = wg_acc[idx] + wg_acc[idx + 32u]; } workgroupBarrier();' : ''}
+    if (ks == 0u && is_active) {
+        let tot = wg_acc[lane] + wg_acc[lane + 16u];
+        y_out[0u * params.rows + row] = tot.x;
+        ${B >= 2 ? 'y_out[1u * params.rows + row] = tot.y;' : ''}
+        ${B >= 3 ? 'y_out[2u * params.rows + row] = tot.z;' : ''}
+        ${B >= 4 ? 'y_out[3u * params.rows + row] = tot.w;' : ''}
+    }
+}
+`;
+}
+
+function makeFp16WideWgsl(B) {
+  return `
+struct GemvParams {
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> params: GemvParams;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(0) @binding(2) var<storage, read> x_vec: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+fn fma_dot4(a: vec4<f32>, b: vec4<f32>, acc: f32) -> f32 {
+    return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
+}
+var<workgroup> wg_acc: array<vec4<f32>, 128u>;
+
+@compute @workgroup_size(128u)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let row = wid.x;
+    if (row >= params.rows) { return; }
+    let cols_v4 = params.cols / 4u;
+    let row_u32 = row * (params.cols / 2u);
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var i: u32 = tid; i < cols_v4; i = i + 128u) {
+        let p0 = unpack2x16float(weights[row_u32 + i * 2u + 0u]);
+        let p1 = unpack2x16float(weights[row_u32 + i * 2u + 1u]);
+        let wv = vec4<f32>(p0.x, p0.y, p1.x, p1.y);
+        acc.x = fma_dot4(wv, x_vec[i], acc.x);
+        ${B >= 2 ? 'acc.y = fma_dot4(wv, x_vec[cols_v4 + i], acc.y);' : ''}
+        ${B >= 3 ? 'acc.z = fma_dot4(wv, x_vec[2u * cols_v4 + i], acc.z);' : ''}
+        ${B >= 4 ? 'acc.w = fma_dot4(wv, x_vec[3u * cols_v4 + i], acc.w);' : ''}
+    }
+    wg_acc[tid] = acc;
+    workgroupBarrier();
+    if (tid < 64u) { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 64u]; } workgroupBarrier();
+    if (tid < 32u) { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 32u]; } workgroupBarrier();
+    if (tid < 16u) { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 16u]; } workgroupBarrier();
+    if (tid < 8u)  { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 8u]; }  workgroupBarrier();
+    if (tid < 4u)  { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 4u]; }  workgroupBarrier();
+    if (tid < 2u)  { wg_acc[tid] = wg_acc[tid] + wg_acc[tid + 2u]; }  workgroupBarrier();
+    if (tid == 0u) {
+        let tot = wg_acc[0u] + wg_acc[1u];
+        y_out[0u * params.rows + row] = tot.x;
+        ${B >= 2 ? 'y_out[1u * params.rows + row] = tot.y;' : ''}
+        ${B >= 3 ? 'y_out[2u * params.rows + row] = tot.z;' : ''}
+        ${B >= 4 ? 'y_out[3u * params.rows + row] = tot.w;' : ''}
+    }
+}
+`;
+}
+
+// Grouped-by-expertId MoeRoutedGemvPooled (Q2_K / Q3_K, swizzle-16):
+// Deduplicates shared experts across B=1..4 tokens so each unique expert's weights are read ONCE
+// per batch while executing bit-exact per-token dot/FMA accumulation!
+// Worklist layout: [slot_base_u32, group_count (1..4), tk0, tk1, tk2, tk3] (6 u32s / group).
+function makeMoePooledGroupedWgsl(quant, perKInput) {
+  const perK = perKInput ? 'true' : 'false';
+  const header = `
+const SWIZZLE_LANES: u32 = 16u;
+const PER_K_INPUT: bool = ${perK};
+struct MoePooledParams {
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    work_count: u32,
+    extra_u32_offset: u32,
+    top_k: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: MoePooledParams;
+@group(0) @binding(1) var<storage, read> pool_weights: array<u32>;
+@group(0) @binding(2) var<storage, read> worklist: array<u32>;
+@group(0) @binding(3) var<storage, read> x_vec: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> y_out: array<f32>;
+`;
+  if (quant === 'Q2_K') {
+    return header + `
+const WORDS_PER_BLK: u32 = 21u;
+@compute @workgroup_size(64u)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let wi = gid.y;
+    if (row >= params.rows || wi >= params.work_count) { return; }
+    let wbase = wi * 6u;
+    let exp_base_u32 = worklist[wbase + 0u] + params.extra_u32_offset;
+    let cnt = worklist[wbase + 1u];
+    let tk0 = worklist[wbase + 2u];
+    let tk1 = worklist[wbase + 3u];
+    let tk2 = worklist[wbase + 4u];
+    let tk3 = worklist[wbase + 5u];
+    let cols_v4 = params.cols / 4u;
+    let xb0 = select((tk0 / params.top_k) * cols_v4, tk0 * cols_v4, PER_K_INPUT);
+    let xb1 = select((tk1 / params.top_k) * cols_v4, tk1 * cols_v4, PER_K_INPUT);
+    let xb2 = select((tk2 / params.top_k) * cols_v4, tk2 * cols_v4, PER_K_INPUT);
+    let xb3 = select((tk3 / params.top_k) * cols_v4, tk3 * cols_v4, PER_K_INPUT);
+    let nb = params.blocks_per_row;
+    let tile = row / SWIZZLE_LANES;
+    let lane = row % SWIZZLE_LANES;
+    let tile_lanes = min(SWIZZLE_LANES, params.rows - tile * SWIZZLE_LANES);
+    let tile_base_u32 = exp_base_u32 + tile * SWIZZLE_LANES * nb * WORDS_PER_BLK;
+    let ones4 = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    let sh0 = vec4<u32>(0u, 2u, 4u, 6u);
+    let sh1 = vec4<u32>(8u, 10u, 12u, 14u);
+    let sh2 = vec4<u32>(16u, 18u, 20u, 22u);
+    let sh3 = vec4<u32>(24u, 26u, 28u, 30u);
+    let m3  = vec4<u32>(3u, 3u, 3u, 3u);
+
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let blk_u32 = tile_base_u32 + b * WORDS_PER_BLK * tile_lanes + lane;
+        let w0  = pool_weights[blk_u32 + 0u * tile_lanes];
+        let sc0 = pool_weights[blk_u32 + 1u * tile_lanes];
+        let sc1 = pool_weights[blk_u32 + 2u * tile_lanes];
+        let sc2 = pool_weights[blk_u32 + 3u * tile_lanes];
+        let sc3 = pool_weights[blk_u32 + 4u * tile_lanes];
+        let dm = unpack2x16float(w0);
+        let d = dm.x;
+        let dmin = dm.y;
+        let b_v4 = b * 64u;
+
+        for (var sw: u32 = 0u; sw < 4u; sw = sw + 1u) {
+            var sc_word: u32 = sc0;
+            if (sw == 1u) { sc_word = sc1; }
+            else if (sw == 2u) { sc_word = sc2; }
+            else if (sw == 3u) { sc_word = sc3; }
+            for (var sub: u32 = 0u; sub < 4u; sub = sub + 1u) {
+                let sb = sw * 4u + sub;
+                let sc_byte = (sc_word >> (sub * 8u)) & 0xFFu;
+                let eff_sc = d * f32(sc_byte & 0xFu);
+                let eff_m  = dmin * f32((sc_byte >> 4u) & 0xFu);
+                let qw = pool_weights[tile_base_u32 + (b * WORDS_PER_BLK + 5u + sb) * tile_lanes + lane];
+                let q0 = vec4<f32>((vec4<u32>(qw) >> sh0) & m3);
+                let q1 = vec4<f32>((vec4<u32>(qw) >> sh1) & m3);
+                let q2 = vec4<f32>((vec4<u32>(qw) >> sh2) & m3);
+                let q3 = vec4<f32>((vec4<u32>(qw) >> sh3) & m3);
+                let sb_v4 = b_v4 + sb * 4u;
+                {
+                    let xv = xb0 + sb_v4;
+                    let x0 = x_vec[xv + 0u]; let x1 = x_vec[xv + 1u]; let x2 = x_vec[xv + 2u]; let x3 = x_vec[xv + 3u];
+                    acc0 = fma(eff_sc, dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), acc0) - eff_m * dot(ones4, x0 + x1 + x2 + x3);
+                }
+                if (cnt >= 2u) {
+                    let xv = xb1 + sb_v4;
+                    let x0 = x_vec[xv + 0u]; let x1 = x_vec[xv + 1u]; let x2 = x_vec[xv + 2u]; let x3 = x_vec[xv + 3u];
+                    acc1 = fma(eff_sc, dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), acc1) - eff_m * dot(ones4, x0 + x1 + x2 + x3);
+                }
+                if (cnt >= 3u) {
+                    let xv = xb2 + sb_v4;
+                    let x0 = x_vec[xv + 0u]; let x1 = x_vec[xv + 1u]; let x2 = x_vec[xv + 2u]; let x3 = x_vec[xv + 3u];
+                    acc2 = fma(eff_sc, dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), acc2) - eff_m * dot(ones4, x0 + x1 + x2 + x3);
+                }
+                if (cnt >= 4u) {
+                    let xv = xb3 + sb_v4;
+                    let x0 = x_vec[xv + 0u]; let x1 = x_vec[xv + 1u]; let x2 = x_vec[xv + 2u]; let x3 = x_vec[xv + 3u];
+                    acc3 = fma(eff_sc, dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), acc3) - eff_m * dot(ones4, x0 + x1 + x2 + x3);
+                }
+            }
+        }
+    }
+    y_out[tk0 * params.rows + row] = acc0;
+    if (cnt >= 2u) { y_out[tk1 * params.rows + row] = acc1; }
+    if (cnt >= 3u) { y_out[tk2 * params.rows + row] = acc2; }
+    if (cnt >= 4u) { y_out[tk3 * params.rows + row] = acc3; }
+}
+`;
+  }
+  return header + `
+fn load_u16_pool_weights(u16_idx: u32) -> u32 {
+    let w = pool_weights[u16_idx >> 1u];
+    return (w >> ((u16_idx & 1u) * 16u)) & 0xFFFFu;
+}
+const U16_PER_BLK: u32 = 55u;
+@compute @workgroup_size(64u)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let wi = gid.y;
+    if (row >= params.rows || wi >= params.work_count) { return; }
+    let wbase = wi * 6u;
+    let exp_base_u16 = (worklist[wbase + 0u] + params.extra_u32_offset) * 2u;
+    let cnt = worklist[wbase + 1u];
+    let tk0 = worklist[wbase + 2u];
+    let tk1 = worklist[wbase + 3u];
+    let tk2 = worklist[wbase + 4u];
+    let tk3 = worklist[wbase + 5u];
+    let cols_v4 = params.cols / 4u;
+    let xb0 = select((tk0 / params.top_k) * cols_v4, tk0 * cols_v4, PER_K_INPUT);
+    let xb1 = select((tk1 / params.top_k) * cols_v4, tk1 * cols_v4, PER_K_INPUT);
+    let xb2 = select((tk2 / params.top_k) * cols_v4, tk2 * cols_v4, PER_K_INPUT);
+    let xb3 = select((tk3 / params.top_k) * cols_v4, tk3 * cols_v4, PER_K_INPUT);
+    let nb = params.blocks_per_row;
+    let tile = row / SWIZZLE_LANES;
+    let lane = row % SWIZZLE_LANES;
+    let tile_lanes = min(SWIZZLE_LANES, params.rows - tile * SWIZZLE_LANES);
+    let tile_base_u16 = exp_base_u16 + tile * SWIZZLE_LANES * nb * U16_PER_BLK;
+    let ones4 = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let blk = tile_base_u16 + b * U16_PER_BLK * tile_lanes + lane;
+        let h_d = load_u16_pool_weights(blk + 0u * tile_lanes);
+        let hs0 = load_u16_pool_weights(blk + 1u * tile_lanes);
+        let hs1 = load_u16_pool_weights(blk + 2u * tile_lanes);
+        let hs2 = load_u16_pool_weights(blk + 3u * tile_lanes);
+        let hs3 = load_u16_pool_weights(blk + 4u * tile_lanes);
+        let d = unpack2x16float(h_d).x;
+        var sc_pairs = array<u32, 4>(hs0, hs1, hs2, hs3);
+        let b_v4 = b * 64u;
+
+        for (var sb: u32 = 0u; sb < 8u; sb = sb + 1u) {
+            let sc_u8 = (sc_pairs[sb >> 1u] >> ((sb & 1u) * 8u)) & 0xFFu;
+            let sc_i8 = (i32(sc_u8 << 24u)) >> 24;
+            let eff_scale = d * f32(sc_i8);
+            let q_off = 5u + sb * 6u;
+            let qb = tile_base_u16 + (b * U16_PER_BLK + q_off) * tile_lanes + lane;
+            let u0 = load_u16_pool_weights(qb + 0u * tile_lanes);
+            let u1 = load_u16_pool_weights(qb + 1u * tile_lanes);
+            let u2 = load_u16_pool_weights(qb + 2u * tile_lanes);
+            let u3 = load_u16_pool_weights(qb + 3u * tile_lanes);
+            let u4 = load_u16_pool_weights(qb + 4u * tile_lanes);
+            let u5 = load_u16_pool_weights(qb + 5u * tile_lanes);
+            let g0 = u0 | ((u1 & 0xFFu) << 16u);
+            let g1 = (u1 >> 8u) | (u2 << 8u);
+            let g2 = u3 | ((u4 & 0xFFu) << 16u);
+            let g3 = (u4 >> 8u) | (u5 << 8u);
+            var groups = array<u32, 4>(g0, g1, g2, g3);
+
+            var sq0: f32 = 0.0; var sx0: f32 = 0.0;
+            var sq1: f32 = 0.0; var sx1: f32 = 0.0;
+            var sq2: f32 = 0.0; var sx2: f32 = 0.0;
+            var sq3: f32 = 0.0; var sx3: f32 = 0.0;
+            let sb_v4 = b_v4 + sb * 8u;
+            for (var g: u32 = 0u; g < 4u; g = g + 1u) {
+                let bits = groups[g];
+                let qa = vec4<f32>(f32((bits >> 0u) & 7u), f32((bits >> 3u) & 7u), f32((bits >> 6u) & 7u), f32((bits >> 9u) & 7u));
+                let qb_v = vec4<f32>(f32((bits >> 12u) & 7u), f32((bits >> 15u) & 7u), f32((bits >> 18u) & 7u), f32((bits >> 21u) & 7u));
+                let goff = sb_v4 + g * 2u;
+                { let xa = x_vec[xb0 + goff]; let xb = x_vec[xb0 + goff + 1u]; sq0 = sq0 + dot(qa, xa) + dot(qb_v, xb); sx0 = sx0 + dot(ones4, xa + xb); }
+                if (cnt >= 2u) { let xa = x_vec[xb1 + goff]; let xb = x_vec[xb1 + goff + 1u]; sq1 = sq1 + dot(qa, xa) + dot(qb_v, xb); sx1 = sx1 + dot(ones4, xa + xb); }
+                if (cnt >= 3u) { let xa = x_vec[xb2 + goff]; let xb = x_vec[xb2 + goff + 1u]; sq2 = sq2 + dot(qa, xa) + dot(qb_v, xb); sx2 = sx2 + dot(ones4, xa + xb); }
+                if (cnt >= 4u) { let xa = x_vec[xb3 + goff]; let xb = x_vec[xb3 + goff + 1u]; sq3 = sq3 + dot(qa, xa) + dot(qb_v, xb); sx3 = sx3 + dot(ones4, xa + xb); }
+            }
+            acc0 = fma(eff_scale, sq0 - 4.0 * sx0, acc0);
+            if (cnt >= 2u) { acc1 = fma(eff_scale, sq1 - 4.0 * sx1, acc1); }
+            if (cnt >= 3u) { acc2 = fma(eff_scale, sq2 - 4.0 * sx2, acc2); }
+            if (cnt >= 4u) { acc3 = fma(eff_scale, sq3 - 4.0 * sx3, acc3); }
+        }
+    }
+    y_out[tk0 * params.rows + row] = acc0;
+    if (cnt >= 2u) { y_out[tk1 * params.rows + row] = acc1; }
+    if (cnt >= 3u) { y_out[tk2 * params.rows + row] = acc2; }
+    if (cnt >= 4u) { y_out[tk3 * params.rows + row] = acc3; }
+}
+`;
 }
 
 export class PleWorkerClient {
@@ -151,6 +582,8 @@ export class UmaResidentEngine {
     this.pleMode = 'bypass';
     this.expertClient = null;
     this.expertPool = null;
+    this.hostRamCache = null;
+    this._cpuCoexecUploadF32 = null;
     this.pCacheMeta = 0;
     this.lastLayerExperts = [];
     this.prevLayerExperts = [];
@@ -171,6 +604,59 @@ export class UmaResidentEngine {
     this.pos = 0;
     this.mtpCommittedPos = 0;
     this.tokHistory = [248044, 248044]; // [t-2, t-1] initialized to EOS
+    this.stepProfile = this._newStepProfile();
+  }
+
+  _newStepProfile() {
+    return {
+      passes: 0,
+      tokens: 0,
+      totalMs: 0,
+      mapAsyncMs: 0,
+      cacheResolveMs: 0,
+      fetchMs: 0,
+      writeBufMs: 0,
+      worklistWriteMs: 0,
+      pleWaitMs: 0,
+      cpuCoexecMs: 0,
+      submitMs: 0,
+      totalChunksTouched: 0,
+      totalMisses: 0,
+      totalL3Misses: 0,
+      zeroMissLayers: 0,
+      totalGroupsDispatched: 0,
+    };
+  }
+
+  resetStepProfile() {
+    this.stepProfile = this._newStepProfile();
+  }
+
+  getStepProfileSummary() {
+    const p = this.stepProfile;
+    const n = Math.max(1, p.passes);
+    const totalLayers = n * Math.max(1, this.layers.length);
+    const known = p.mapAsyncMs + p.cacheResolveMs + p.fetchMs + p.writeBufMs + p.worklistWriteMs + p.pleWaitMs + p.cpuCoexecMs + p.submitMs;
+    const gpuTail = Math.max(0, p.totalMs - known);
+    return {
+      passes: p.passes,
+      tokens: p.tokens,
+      avgPassMs: Number((p.totalMs / n).toFixed(2)),
+      mapAsyncMs: Number((p.mapAsyncMs / n).toFixed(2)),
+      cacheResolveMs: Number((p.cacheResolveMs / n).toFixed(2)),
+      fetchMs: Number((p.fetchMs / n).toFixed(2)),
+      writeBufMs: Number((p.writeBufMs / n).toFixed(2)),
+      worklistWriteMs: Number((p.worklistWriteMs / n).toFixed(2)),
+      pleWaitMs: Number((p.pleWaitMs / n).toFixed(2)),
+      cpuCoexecMs: Number((p.cpuCoexecMs / n).toFixed(2)),
+      submitMs: Number((p.submitMs / n).toFixed(2)),
+      gpuTailMs: Number((gpuTail / n).toFixed(2)),
+      avgChunksPerLayer: Number((p.totalChunksTouched / totalLayers).toFixed(2)),
+      avgGroupsPerLayer: Number((p.totalGroupsDispatched / totalLayers).toFixed(2)),
+      zeroMissLayerPct: Number(((p.zeroMissLayers / totalLayers) * 100).toFixed(1)),
+      avgMissesPerPass: Number((p.totalMisses / n).toFixed(1)),
+      avgL3MissesPerPass: Number((p.totalL3Misses / n).toFixed(1)),
+    };
   }
 
   _getWgslEx(kid, targetId, useSg, wgSize, quantFmt, swizzleLanes, hidden, hcLr, headDim, flagA, batchSize = 1, embedRepeatHc = 1) {
@@ -275,7 +761,11 @@ export class UmaResidentEngine {
     const cols = rec.dims[1];
     const nb = cols / BLOCK_ELEMS[rec.quant];
     const sw = rec.quant === 'FP16' ? 0 : rec.swizzle_lanes;
-    const baseName = `gemv_${rec.quant}_${sw}`;
+    const useKSplitQ = this.isPooledMode && sw === 16 && rows <= 32768 && (rec.quant === 'Q8_0' || rec.quant === 'Q4_0');
+    const useWideFp16 = this.isPooledMode && rec.quant === 'FP16' && rows <= 512;
+    const baseName = useKSplitQ
+      ? `gemv_ksplit_${rec.quant}_16`
+      : (useWideFp16 ? 'gemv_wide_FP16_0' : `gemv_${rec.quant}_${sw}`);
     const uBuf = makeUniform(this.device, `uG:${tensorName}`, new Uint32Array([rows, cols, nb, 0]));
     this.staticUniforms.push(uBuf);
     const pipes = [
@@ -285,11 +775,14 @@ export class UmaResidentEngine {
       this.pipelines.get(`${baseName}_b3`),
       this.pipelines.get(`${baseName}_b4`),
     ];
+    const gx = useKSplitQ
+      ? Math.ceil(rows / 16)
+      : (useWideFp16 ? rows : (rec.quant === 'FP16' ? Math.ceil(rows / 4) : Math.ceil(rows / 64)));
     return {
       pipes,
       pipe: pipes[1],
       bg: this._bg(this.gemvLayout, [uBuf, resource, xBuf, yBuf]),
-      gx: rec.quant === 'FP16' ? Math.ceil(rows / 4) : Math.ceil(rows / 64),
+      gx,
     };
   }
 
@@ -502,7 +995,23 @@ export class UmaResidentEngine {
     const Q2_SLOT_BYTES = 1032192; // 688,128 (gate_up) + 344,064 (down)
     const BYPASS_SLOTS = MAX_BATCH * this.cfg.topK; // 32 transient slots for TinyLFU-rejected cold scans
     const BYPASS_SLOT_BYTES = Q3_SLOT_BYTES;
-    const MAX_CHUNK_BYTES = 480 * 1024 * 1024; // <= 512 MiB bind-safe cap
+    // 2-tier compact MAP_WRITE | COPY_SRC staging rings (small: 2.58 MiB for 1-2 misses/layer,
+    // med: 5.16 MiB for 3-5 misses/layer; rare >5-miss layers fall back to writeBuffer).
+    // Minimizes Chrome Mojo MAP_WRITE IPC flush bytes per layer while avoiding Dawn writeBuffer copy.
+    const UPLOAD_RING_SLOTS = 4;
+    const UPLOAD_STAGE_SMALL_BYTES = 2 * Q3_SLOT_BYTES; // 2,703,360 B (2.58 MiB: 2 Q3 or 2 Q2)
+    const UPLOAD_STAGE_MED_BYTES = 4 * Q3_SLOT_BYTES;   // 5,406,720 B (5.16 MiB: 4 Q3 or 5 Q2)
+    const WL_STRIDE = 6; // [slotBaseU32, count, tk0, tk1, tk2, tk3]
+    const WL_BYTES = MAX_BATCH * this.cfg.topK * WL_STRIDE * 4;
+    const deviceMaxBind = Math.min(
+      this.device.limits?.maxStorageBufferBindingSize || (512 * 1024 * 1024),
+      this.device.limits?.maxBufferSize || (512 * 1024 * 1024)
+    );
+    // Consolidate expert pool chunks up to ~1.94 GiB on 2 GiB-capable discrete GPUs (2-3 chunks total),
+    // while keeping <= 480 MiB chunks on 512 MiB-capped adapters.
+    const MAX_CHUNK_BYTES = deviceMaxBind >= 1024 * 1024 * 1024
+      ? Math.min(deviceMaxBind - 64 * 1024 * 1024, 1984 * 1024 * 1024)
+      : Math.min(deviceMaxBind, 480 * 1024 * 1024);
 
     const totalBudgetBytes = Math.max(256, expertCacheMiB) * 1024 * 1024;
     const q3BudgetBytes = Math.floor(totalBudgetBytes * 0.125);
@@ -532,7 +1041,7 @@ export class UmaResidentEngine {
       const nSlots = Math.min(slotsPerChunkQ3, capQ3 - c * slotsPerChunkQ3);
       const byteSize = nSlots * Q3_SLOT_BYTES;
       const buf = makeStorage(this.device, `expPool_Q3_c${c}`, byteSize);
-      const worklistBuf = makeStorage(this.device, `wl_Q3_c${c}`, MAX_BATCH * this.cfg.topK * 8);
+      const worklistBuf = makeStorage(this.device, `wl_Q3_c${c}`, WL_BYTES);
       const uGu = makeUniform(this.device, `uPoolGu_Q3_c${c}`, new Uint32Array(8));
       const uDn = makeUniform(this.device, `uPoolDn_Q3_c${c}`, new Uint32Array(8));
       chunks.push({
@@ -546,6 +1055,10 @@ export class UmaResidentEngine {
         worklistBuf,
         uGu,
         uDn,
+        wlU32: new Uint32Array(MAX_BATCH * this.cfg.topK * WL_STRIDE),
+        uGuU32: new Uint32Array(8),
+        uDnU32: new Uint32Array(8),
+        wlLen: 0,
         pipeGuQ3: this.pipelines.get('moe_pooled_Q3_K_shared'),
         pipeDnQ3: this.pipelines.get('moe_pooled_Q3_K_perk'),
         bgGuQ3: this._bg('moe_pooled_Q3_K_shared', [uGu, buf, worklistBuf, sc.mixed, sc.routedGateUp]),
@@ -559,7 +1072,7 @@ export class UmaResidentEngine {
       const nSlots = Math.min(slotsPerChunkQ2, capQ2 - c * slotsPerChunkQ2);
       const byteSize = nSlots * Q2_SLOT_BYTES;
       const buf = makeStorage(this.device, `expPool_Q2_c${c}`, byteSize);
-      const worklistBuf = makeStorage(this.device, `wl_Q2_c${c}`, MAX_BATCH * this.cfg.topK * 8);
+      const worklistBuf = makeStorage(this.device, `wl_Q2_c${c}`, WL_BYTES);
       const uGu = makeUniform(this.device, `uPoolGu_Q2_c${c}`, new Uint32Array(8));
       const uDn = makeUniform(this.device, `uPoolDn_Q2_c${c}`, new Uint32Array(8));
       chunks.push({
@@ -573,6 +1086,10 @@ export class UmaResidentEngine {
         worklistBuf,
         uGu,
         uDn,
+        wlU32: new Uint32Array(MAX_BATCH * this.cfg.topK * WL_STRIDE),
+        uGuU32: new Uint32Array(8),
+        uDnU32: new Uint32Array(8),
+        wlLen: 0,
         pipeGuQ2: this.pipelines.get('moe_pooled_Q2_K_shared'),
         pipeDnQ2: this.pipelines.get('moe_pooled_Q2_K_perk'),
         bgGuQ2: this._bg('moe_pooled_Q2_K_shared', [uGu, buf, worklistBuf, sc.mixed, sc.routedGateUp]),
@@ -584,7 +1101,7 @@ export class UmaResidentEngine {
     // 3. Transient TinyLFU-Reject Bypass Chunk (index = q3ChunkCount + q2ChunkCount, ~41.25 MiB)
     const bypassBytes = BYPASS_SLOTS * BYPASS_SLOT_BYTES;
     const bypassBuf = makeStorage(this.device, 'expPool_Bypass', bypassBytes);
-    const bypassWl = makeStorage(this.device, 'wl_Bypass', MAX_BATCH * this.cfg.topK * 8);
+    const bypassWl = makeStorage(this.device, 'wl_Bypass', WL_BYTES);
     const bypassUGu = makeUniform(this.device, 'uPoolGu_Bypass', new Uint32Array(8));
     const bypassUDn = makeUniform(this.device, 'uPoolDn_Bypass', new Uint32Array(8));
     const bypassChunkIdx = chunks.length;
@@ -599,6 +1116,10 @@ export class UmaResidentEngine {
       worklistBuf: bypassWl,
       uGu: bypassUGu,
       uDn: bypassUDn,
+      wlU32: new Uint32Array(MAX_BATCH * this.cfg.topK * WL_STRIDE),
+      uGuU32: new Uint32Array(8),
+      uDnU32: new Uint32Array(8),
+      wlLen: 0,
       pipeGuQ3: this.pipelines.get('moe_pooled_Q3_K_shared'),
       pipeDnQ3: this.pipelines.get('moe_pooled_Q3_K_perk'),
       bgGuQ3: this._bg('moe_pooled_Q3_K_shared', [bypassUGu, bypassBuf, bypassWl, sc.mixed, sc.routedGateUp]),
@@ -609,9 +1130,27 @@ export class UmaResidentEngine {
       bgDnQ2: this._bg('moe_pooled_Q2_K_perk', [bypassUDn, bypassBuf, bypassWl, sc.routedAct, sc.routedDown]),
     });
 
+    const makeUploadRing = (prefix, sizeBytes) => Array.from({ length: UPLOAD_RING_SLOTS }, (_, idx) => ({
+      buf: this.device.createBuffer({
+        label: `${prefix}_${idx}`,
+        size: sizeBytes,
+        usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true,
+      }),
+      pendingMap: null,
+    }));
+    const uploadRingSmall = makeUploadRing('expUploadSmall', UPLOAD_STAGE_SMALL_BYTES);
+    const uploadRingMed = makeUploadRing('expUploadMed', UPLOAD_STAGE_MED_BYTES);
+
     this.expertPool = {
       chunks,
       bypassChunkIdx,
+      uploadRingSmall,
+      uploadRingMed,
+      uploadStageSmallBytes: UPLOAD_STAGE_SMALL_BYTES,
+      uploadStageMedBytes: UPLOAD_STAGE_MED_BYTES,
+      uploadCursorSmall: 0,
+      uploadCursorMed: 0,
       capQ2,
       capQ3,
       totalSlots: capQ2 + capQ3,
@@ -636,6 +1175,7 @@ export class UmaResidentEngine {
     useOpfs = true,
     executionMode = 'UMA_RESIDENT', // 'UMA_RESIDENT' | 'DISCRETE_VRAM_LRU' | 'LOW_MEM_STREAM'
     expertCacheMiB = null,          // null -> auto (3700 MiB for DISCRETE_VRAM_LRU, 1024 MiB for LOW_MEM_STREAM)
+    hostRamCacheMiB = null,         // null -> auto Tier-2 Host RAM slab budget (0 disables L2 RAM cache)
     expertSourceMode = null,        // 'opfs' | 'http' (defaults to useOpfs ? 'opfs' : 'http')
     enableMtp = null,               // null -> true for UMA/DISCRETE_VRAM_LRU, false for LOW_MEM_STREAM
     enableCpuCoexec = null,         // null -> auto-enable in pooled mode ONLY when COI + MT WASM pthreads active
@@ -657,15 +1197,17 @@ export class UmaResidentEngine {
     const wantMtp = (enableMtp !== null) ? Boolean(enableMtp) : (executionMode !== 'LOW_MEM_STREAM');
     const targetCacheMiB = (expertCacheMiB !== null)
       ? Number(expertCacheMiB)
-      : (executionMode === 'LOW_MEM_STREAM' ? 1024 : 3700);
+      : (executionMode === 'LOW_MEM_STREAM' ? 1024 : 3900);
     const expSrcMode = expertSourceMode || (useOpfs ? 'opfs' : 'http');
     const hasPthreads = Boolean(this.mod._thermal_q4_has_pthreads && this.mod._thermal_q4_has_pthreads() === 1);
     const hasSimd128 = Boolean(this.mod._thermal_q4_has_simd128 && this.mod._thermal_q4_has_simd128() === 1);
     const isCoi = Boolean(globalThis.crossOriginIsolated);
+    // Default cpuCoexec to false in DISCRETE_VRAM_LRU (avoids 40x mixedReadback.mapAsync stalls on
+    // discrete GPUs where L1 VRAM + L2 Host RAM covers ~99%+); auto-enable only in LOW_MEM_STREAM.
     this.cpuCoexecEnabled = this.isPooledMode && (
       enableCpuCoexec !== null
         ? Boolean(enableCpuCoexec) && Boolean(this.mod._thermal_q4_simd_experts_batch_c)
-        : (isCoi && hasPthreads && Boolean(this.mod._thermal_q4_simd_experts_batch_c))
+        : (executionMode === 'LOW_MEM_STREAM' && isCoi && hasPthreads && Boolean(this.mod._thermal_q4_simd_experts_batch_c))
     );
     this.cpuCoexecStats = {
       enabled: this.cpuCoexecEnabled,
@@ -706,6 +1248,11 @@ export class UmaResidentEngine {
         this.shardBuffers.set(s.filename, loaded.gpuBuf);
         mtpVramBytes += loaded.totalBytes;
       }
+      // Initialize Tier-2 Host RAM slab cache (L1 VRAM -> L2 Host RAM -> L3 OPFS/HTTP)
+      if (this.hostRamCache) this.hostRamCache.clear();
+      this.hostRamCache = new HostRamExpertCache({ budgetMiB: hostRamCacheMiB });
+      this._cpuCoexecUploadF32 = new Float32Array(hiddenSize);
+
       // Initialize dedicated OPFS/HTTP Expert Fetcher & 1-Layer-Ahead SPSC Prefetch Worker
       this.expertClient = new ExpertWorkerClient();
       this.expertWorkerInfo = await this.expertClient.init({
@@ -807,10 +1354,10 @@ export class UmaResidentEngine {
     ];
     if (this.isPooledMode) {
       compileJobs.push(
-        this._compile('moe_pooled_Q2_K_shared', this._getWgslEx(19, tgt, false, 64, 4, 16, H, LR, 256, 0)),
-        this._compile('moe_pooled_Q2_K_perk', this._getWgslEx(19, tgt, false, 64, 4, 16, H, LR, 256, 1)),
-        this._compile('moe_pooled_Q3_K_shared', this._getWgslEx(19, tgt, false, 64, 3, 16, H, LR, 256, 0)),
-        this._compile('moe_pooled_Q3_K_perk', this._getWgslEx(19, tgt, false, 64, 3, 16, H, LR, 256, 1)),
+        this._compile('moe_pooled_Q2_K_shared', makeMoePooledGroupedWgsl('Q2_K', false)),
+        this._compile('moe_pooled_Q2_K_perk', makeMoePooledGroupedWgsl('Q2_K', true)),
+        this._compile('moe_pooled_Q3_K_shared', makeMoePooledGroupedWgsl('Q3_K', false)),
+        this._compile('moe_pooled_Q3_K_perk', makeMoePooledGroupedWgsl('Q3_K', true)),
       );
     }
     for (let B = 1; B <= MAX_BATCH; ++B) {
@@ -823,6 +1370,13 @@ export class UmaResidentEngine {
         this._compile(`gemv_Q4_0_16_b${B}`, this._getWgslEx(9, tgt, false, 64, 2, 16, H, LR, 256, 0, B), this.gemvPipeLayout),
         this._compile(`gemv_Q4_0_0_b${B}`, this._getWgslEx(9, tgt, false, 64, 2, 0, H, LR, 256, 0, B), this.gemvPipeLayout),
       );
+      if (this.isPooledMode) {
+        compileJobs.push(
+          this._compile(`gemv_ksplit_Q8_0_16_b${B}`, makeQ8KSplitWgsl(B, 16), this.gemvPipeLayout),
+          this._compile(`gemv_ksplit_Q4_0_16_b${B}`, makeQ4KSplitWgsl(B, 16), this.gemvPipeLayout),
+          this._compile(`gemv_wide_FP16_0_b${B}`, makeFp16WideWgsl(B), this.gemvPipeLayout),
+        );
+      }
     }
     await Promise.all(compileJobs);
 
@@ -1056,6 +1610,8 @@ export class UmaResidentEngine {
       cpuCoexecEnabled: this.cpuCoexecEnabled,
       pthreadsActive: this.cpuCoexecStats.pthreadsActive,
       simd128Active: this.cpuCoexecStats.simd128Active,
+      hostRamCacheBudgetMiB: this.hostRamCache ? this.hostRamCache.budgetMiB : 0,
+      hostRamCacheEnabled: this.hostRamCache ? this.hostRamCache.enabled : false,
     };
 
     return {
@@ -1279,7 +1835,7 @@ export class UmaResidentEngine {
     runOp(layer.mlpHc.injOp);
     run(this.pipelines.get(`hc_up_combine_b${B}`), layer.mlpHc.upBg, Math.ceil(H / 4));
 
-    // Router + Shared Expert (overlapped cleanly before routed MoE!)
+    // Router + Shared Expert (single fused Phase 1 submit per layer avoids extra D3D12 command list overhead)
     runOp(layer.moe.routerGemv);
     run(this.pipelines.get('moe_router'), layer.moe.routerTopkBg, B);
     runOp(layer.moe.sharedGateOp);
@@ -1340,6 +1896,7 @@ export class UmaResidentEngine {
   // async prefetch for Layer `l+1`, uploads any misses/bypasses (or runs bypassed cold scans on
   // CPU WASM SIMD128 thread pool when cpuCoexecEnabled!), and prepares compact per-chunk worklists.
   async _resolveAndUploadLayerExperts(layer, topkIds, B, mixedF32 = null) {
+    const tResolve0 = performance.now();
     const l = layer.index;
     const isQ3 = layer.moe.isQ3;
     const pool = this.expertPool;
@@ -1423,7 +1980,9 @@ export class UmaResidentEngine {
             continue;
           }
           if ((this.mod._thermal_q4_cache_peek(l + 1, ne, nextIsQ3) >>> 0) === 0xFFFFFFFF) {
-            toPrefetch.push([l + 1, ne]);
+            if (!this.hostRamCache || !this.hostRamCache.has(l + 1, ne, Boolean(nextIsQ3))) {
+              toPrefetch.push([l + 1, ne]);
+            }
           }
         }
         if (toPrefetch.length > 0) {
@@ -1432,34 +1991,139 @@ export class UmaResidentEngine {
       }
     }
 
-    // Fetch misses from Expert Worker (serves SPSC prefetch hits in 0 ms I/O, demand reads from OPFS/HTTP)
+    // Resolve L1 VRAM misses against Tier-2 Host RAM slab cache FIRST (zero-copy, 0 ms I/O, 0 worker IPC!).
+    // Stage up to 5.16 MiB/layer via pre-mapped MAP_WRITE | COPY_SRC ring (overflow falls back to writeBuffer).
+    const cacheResolveMs = performance.now() - tResolve0;
     let fetchMs = 0;
+    let writeBufMs = 0;
+    let cpuCoexecMs = 0;
+    let l3MissCount = 0;
+    let uploadStageEntry = null;
+    const gpuCopies = []; // [{ srcOff, dstBuf, dstOff, byteLength }]
     const cpuBypassData = new Map(); // expId -> { guPtr, dnPtr, byteLength }
-    if (misses.length > 0) {
-      const reqItems = misses.map((m) => [m.layerId, m.expId]);
-      const fetched = await this.expertClient.fetchExperts(reqItems);
-      fetchMs = fetched.elapsedMs || 0;
-      const srcU8 = new Uint8Array(fetched.buffer);
 
+    if (misses.length > 0) {
       let cpuWeightCursor = 0;
+      const l3Misses = [];
+      const gpuSrcs = [];
+
       for (let i = 0; i < misses.length; ++i) {
         const m = misses[i];
-        const meta = fetched.metas[i];
-        if (m.cpuBypass) {
-          const cs = this.cpuCoexecScratch;
-          const dstPtr = cs.pWeights + cpuWeightCursor * cs.maxWeightSlot;
-          this.mod.HEAPU8.set(srcU8.subarray(meta.byteOffset, meta.byteOffset + meta.byteLength), dstPtr);
-          cpuBypassData.set(m.expId, {
-            guPtr: dstPtr,
-            dnPtr: dstPtr + meta.guBytes,
-            byteLength: meta.byteLength,
-          });
-          cpuWeightCursor++;
-          this.cpuCoexecStats.bytesSavedGpuUpload += meta.byteLength;
+        const l2Hit = this.hostRamCache ? this.hostRamCache.get(m.layerId, m.expId, isQ3) : null;
+        if (l2Hit) {
+          if (m.cpuBypass) {
+            const cs = this.cpuCoexecScratch;
+            const dstPtr = cs.pWeights + cpuWeightCursor * cs.maxWeightSlot;
+            this.mod.HEAPU8.set(l2Hit.slab.subarray(l2Hit.byteOffset, l2Hit.byteOffset + l2Hit.byteLength), dstPtr);
+            cpuBypassData.set(m.expId, {
+              guPtr: dstPtr,
+              dnPtr: dstPtr + l2Hit.guBytes,
+              byteLength: l2Hit.byteLength,
+            });
+            cpuWeightCursor++;
+            this.cpuCoexecStats.bytesSavedGpuUpload += l2Hit.byteLength;
+          } else {
+            gpuSrcs.push({
+              dstBuf: pool.chunks[m.chunkId].buf,
+              dstOff: m.dstByteOffset,
+              slab: l2Hit.slab,
+              srcOff: l2Hit.byteOffset,
+              byteLength: l2Hit.byteLength,
+            });
+          }
         } else {
-          const ch = pool.chunks[m.chunkId];
-          this.device.queue.writeBuffer(ch.buf, m.dstByteOffset, srcU8, meta.byteOffset, meta.byteLength);
+          l3Misses.push(m);
         }
+      }
+
+      if (l3Misses.length > 0) {
+        l3MissCount = l3Misses.length;
+        const tf0 = performance.now();
+        const reqItems = l3Misses.map((m) => [m.layerId, m.expId]);
+        const fetched = await this.expertClient.fetchExperts(reqItems);
+        fetchMs = performance.now() - tf0;
+        const srcU8 = new Uint8Array(fetched.buffer);
+
+        for (let i = 0; i < l3Misses.length; ++i) {
+          const m = l3Misses[i];
+          const meta = fetched.metas[i];
+          // Admit into Tier-2 Host RAM cache so future VRAM misses & evictions serve from DDR5 RAM!
+          if (this.hostRamCache && this.hostRamCache.enabled) {
+            this.hostRamCache.put(
+              m.layerId,
+              m.expId,
+              isQ3,
+              srcU8,
+              meta.byteOffset,
+              meta.byteLength,
+              meta.guBytes,
+              meta.dnBytes
+            );
+          }
+          if (m.cpuBypass) {
+            const cs = this.cpuCoexecScratch;
+            const dstPtr = cs.pWeights + cpuWeightCursor * cs.maxWeightSlot;
+            this.mod.HEAPU8.set(srcU8.subarray(meta.byteOffset, meta.byteOffset + meta.byteLength), dstPtr);
+            cpuBypassData.set(m.expId, {
+              guPtr: dstPtr,
+              dnPtr: dstPtr + meta.guBytes,
+              byteLength: meta.byteLength,
+            });
+            cpuWeightCursor++;
+            this.cpuCoexecStats.bytesSavedGpuUpload += meta.byteLength;
+          } else {
+            gpuSrcs.push({
+              dstBuf: pool.chunks[m.chunkId].buf,
+              dstOff: m.dstByteOffset,
+              slab: srcU8,
+              srcOff: meta.byteOffset,
+              byteLength: meta.byteLength,
+            });
+          }
+        }
+      }
+
+      if (gpuSrcs.length > 0) {
+        const tw0 = performance.now();
+        let totalBytes = 0;
+        for (let i = 0; i < gpuSrcs.length; ++i) totalBytes += gpuSrcs[i].byteLength;
+        const useSmall = totalBytes <= pool.uploadStageSmallBytes;
+        const ring = useSmall ? pool.uploadRingSmall : pool.uploadRingMed;
+        const stageCap = useSmall ? pool.uploadStageSmallBytes : pool.uploadStageMedBytes;
+        const stEntry = useSmall
+          ? ring[(pool.uploadCursorSmall++) % ring.length]
+          : ring[(pool.uploadCursorMed++) % ring.length];
+        if (stEntry.pendingMap) {
+          await stEntry.pendingMap;
+          stEntry.pendingMap = null;
+        }
+        if (stEntry.buf.mapState !== 'mapped') {
+          await stEntry.buf.mapAsync(GPUMapMode.WRITE);
+        }
+        const dstU8 = new Uint8Array(stEntry.buf.getMappedRange());
+        let cursor = 0;
+        const overflow = [];
+        for (let i = 0; i < gpuSrcs.length; ++i) {
+          const g = gpuSrcs[i];
+          if (cursor + g.byteLength <= stageCap) {
+            dstU8.set(g.slab.subarray(g.srcOff, g.srcOff + g.byteLength), cursor);
+            gpuCopies.push({ srcOff: cursor, dstBuf: g.dstBuf, dstOff: g.dstOff, byteLength: g.byteLength });
+            cursor += g.byteLength;
+          } else {
+            overflow.push(g);
+          }
+        }
+        stEntry.buf.unmap();
+        if (gpuCopies.length > 0) {
+          uploadStageEntry = stEntry;
+        } else {
+          stEntry.pendingMap = stEntry.buf.mapAsync(GPUMapMode.WRITE);
+        }
+        for (let i = 0; i < overflow.length; ++i) {
+          const g = overflow[i];
+          this.device.queue.writeBuffer(g.dstBuf, g.dstOff, g.slab, g.srcOff, g.byteLength);
+        }
+        writeBufMs = performance.now() - tw0;
       }
     }
 
@@ -1495,45 +2159,82 @@ export class UmaResidentEngine {
         this.mod._thermal_q4_simd_experts_batch_c(cs.pDesc, numJobs, 4);
         // Upload ONLY 8 KB (2048 floats) per CPU-executed expert directly into sc.routedDown[tkIdx * H * 4]!
         const yF32Base = cs.pY >>> 2;
+        const yCopy = this._cpuCoexecUploadF32 || (this._cpuCoexecUploadF32 = new Float32Array(H));
         for (let j = 0; j < numJobs; ++j) {
           const tkIdx = jobTkIndices[j];
-          const yCopy = new Float32Array(this.mod.HEAPF32.subarray(yF32Base + j * H, yF32Base + (j + 1) * H));
+          yCopy.set(this.mod.HEAPF32.subarray(yF32Base + j * H, yF32Base + (j + 1) * H));
           this.device.queue.writeBuffer(this.scratch.routedDown, tkIdx * H * 4, yCopy);
         }
         this.cpuCoexecStats.expertsExecuted += numJobs;
         this.cpuCoexecStats.batchesExecuted += 1;
-        this.cpuCoexecStats.totalMs += (performance.now() - tCpu0);
+        cpuCoexecMs = (performance.now() - tCpu0);
+        this.cpuCoexecStats.totalMs += cpuCoexecMs;
       }
     }
 
-    // Assemble compact per-chunk GPU worklists [tkIdx, slotBaseU32, ...] for GPU-resident/admitted experts ONLY
-    const byChunk = new Map();
+    // Assemble deduplicated per-chunk GPU worklists [slotBaseU32, count (1..4), tk0, tk1, tk2, tk3]
+    // so shared experts across B=1..4 tokens are read ONCE per batch!
+    const tWl0 = performance.now();
+    const chunks = pool.chunks;
+    for (let c = 0; c < chunks.length; ++c) chunks[c].wlLen = 0;
+    const expGroupPos = new Map(); // expId -> base index in chunk.wlU32
+
     for (let tkIdx = 0; tkIdx < totalTk; ++tkIdx) {
       const expId = topkIds[tkIdx] >>> 0;
       const loc = expLoc.get(expId);
       if (loc.cpuBypass) continue;
-      let arr = byChunk.get(loc.chunkId);
-      if (!arr) {
-        arr = [];
-        byChunk.set(loc.chunkId, arr);
+      const ch = chunks[loc.chunkId];
+      let gPos = expGroupPos.get(expId);
+      if (gPos !== undefined && ch.wlU32[gPos + 1] < 4) {
+        const cnt = ch.wlU32[gPos + 1];
+        ch.wlU32[gPos + 2 + cnt] = tkIdx;
+        ch.wlU32[gPos + 1] = cnt + 1;
+      } else {
+        gPos = ch.wlLen;
+        ch.wlU32[gPos + 0] = loc.slotBaseU32;
+        ch.wlU32[gPos + 1] = 1;
+        ch.wlU32[gPos + 2] = tkIdx;
+        ch.wlU32[gPos + 3] = 0;
+        ch.wlU32[gPos + 4] = 0;
+        ch.wlU32[gPos + 5] = 0;
+        ch.wlLen = gPos + 6;
+        expGroupPos.set(expId, gPos);
       }
-      arr.push(tkIdx, loc.slotBaseU32);
     }
 
     const touchedChunks = [];
+    let totalGroups = 0;
     const blkElems = layer.moe.blkElems;
     const downOffU32 = layer.moe.downOffU32;
-    for (const [chunkId, list] of byChunk.entries()) {
-      const chunk = pool.chunks[chunkId];
-      const count = list.length >>> 1;
-      const wl = new Uint32Array(list);
-      this.device.queue.writeBuffer(chunk.worklistBuf, 0, wl);
-      this.device.queue.writeBuffer(chunk.uGu, 0, new Uint32Array([2 * moeInter, H, H / blkElems, count, 0, topK, 0, 0]));
-      this.device.queue.writeBuffer(chunk.uDn, 0, new Uint32Array([H, moeInter, moeInter / blkElems, count, downOffU32, topK, 0, 0]));
+    for (let c = 0; c < chunks.length; ++c) {
+      const chunk = chunks[c];
+      if (chunk.wlLen === 0) continue;
+      const count = chunk.wlLen / 6;
+      totalGroups += count;
+      this.device.queue.writeBuffer(chunk.worklistBuf, 0, chunk.wlU32, 0, chunk.wlLen);
+      const uGu = chunk.uGuU32;
+      uGu[0] = 2 * moeInter; uGu[1] = H; uGu[2] = H / blkElems; uGu[3] = count; uGu[4] = 0; uGu[5] = topK; uGu[6] = 0; uGu[7] = 0;
+      this.device.queue.writeBuffer(chunk.uGu, 0, uGu);
+      const uDn = chunk.uDnU32;
+      uDn[0] = H; uDn[1] = moeInter; uDn[2] = moeInter / blkElems; uDn[3] = count; uDn[4] = downOffU32; uDn[5] = topK; uDn[6] = 0; uDn[7] = 0;
+      this.device.queue.writeBuffer(chunk.uDn, 0, uDn);
       touchedChunks.push({ chunk, count });
     }
+    const worklistWriteMs = performance.now() - tWl0;
 
-    return { touchedChunks, missCount: misses.length, fetchMs };
+    return {
+      touchedChunks,
+      uploadStageEntry,
+      gpuCopies,
+      totalGroups,
+      missCount: misses.length,
+      l3MissCount,
+      cacheResolveMs,
+      fetchMs,
+      writeBufMs,
+      worklistWriteMs,
+      cpuCoexecMs,
+    };
   }
 
   // Batched B in 1..4 target forward pass with upfront batched Layer-1 OPFS PLE lookup.
@@ -1572,8 +2273,7 @@ export class UmaResidentEngine {
 
     if (this.isPooledMode) {
       // Pooled Mode (DISCRETE_VRAM_LRU / LOW_MEM_STREAM):
-      // Fuses Layer l Phase 3 + Layer l+1 Phase 1 into ONE GPU submit per layer (zero extra submits)
-      // while overlapping 1-layer-ahead OPFS/HTTP SPSC prefetch in ExpertWorker!
+      // Fuses expert staging DMA copy + Layer l Phase 3 + Layer l+1 Phase 1 into ONE GPU submit per layer!
       const enc0 = this.device.createCommandEncoder();
       {
         const p = enc0.beginComputePass();
@@ -1588,7 +2288,9 @@ export class UmaResidentEngine {
 
       const readBytes = B * this.cfg.topK * 4;
       const mixedReadBytes = B * H * 4;
+      const prof = this.stepProfile;
       for (let l = 0; l < this.layers.length; ++l) {
+        const tMap0 = performance.now();
         let topkIds;
         let mixedF32 = null;
         if (this.cpuCoexecEnabled && this.scratch.mixedReadback) {
@@ -1605,14 +2307,27 @@ export class UmaResidentEngine {
           topkIds = new Uint32Array(this.scratch.topkReadback.getMappedRange(0, readBytes).slice(0));
           this.scratch.topkReadback.unmap();
         }
+        prof.mapAsyncMs += (performance.now() - tMap0);
 
-        const { touchedChunks } = await this._resolveAndUploadLayerExperts(this.layers[l], topkIds, B, mixedF32);
+        const rExp = await this._resolveAndUploadLayerExperts(this.layers[l], topkIds, B, mixedF32);
+        const { touchedChunks } = rExp;
+        prof.cacheResolveMs += rExp.cacheResolveMs;
+        prof.fetchMs += rExp.fetchMs;
+        prof.writeBufMs += rExp.writeBufMs;
+        prof.worklistWriteMs += rExp.worklistWriteMs;
+        prof.cpuCoexecMs += rExp.cpuCoexecMs;
+        prof.totalChunksTouched += touchedChunks.length;
+        prof.totalGroupsDispatched += rExp.totalGroups;
+        prof.totalMisses += rExp.missCount;
+        prof.totalL3Misses += rExp.l3MissCount;
+        if (rExp.missCount === 0) prof.zeroMissLayers += 1;
 
         // Before encoding Layer 1 Phase 1, await overlapped upfront Layer-1 PLE batch & upload!
         if (l === 0) {
           const tPleWait0 = performance.now();
           pleRes = await plePromise;
           pleWaitMs = performance.now() - tPleWait0;
+          prof.pleWaitMs += pleWaitMs;
           if (pleRes && pleRes.mode === 'opfs') {
             const vec = B === 1 ? pleRes.pleVec : pleRes.pleVecBatch;
             this.device.queue.writeBuffer(this.scratch.pleEmb, 0, vec);
@@ -1620,16 +2335,31 @@ export class UmaResidentEngine {
           if (onTrace) await onTrace(`pos=${basePos} B=${B} ple=${pleRes?.mode} (${pleWaitMs.toFixed(2)}ms)`);
         }
 
+        const tSub0 = performance.now();
         const encNext = this.device.createCommandEncoder();
+        if (rExp.uploadStageEntry && rExp.gpuCopies.length > 0) {
+          const stBuf = rExp.uploadStageEntry.buf;
+          for (let ci = 0; ci < rExp.gpuCopies.length; ++ci) {
+            const cp = rExp.gpuCopies[ci];
+            encNext.copyBufferToBuffer(stBuf, cp.srcOff, cp.dstBuf, cp.dstOff, cp.byteLength);
+          }
+        }
         this._encodeLayerPhase3(encNext, this.layers[l], B, touchedChunks);
         if (l + 1 < this.layers.length) {
           this._encodeLayerPhase1(encNext, this.layers[l + 1], B, captureSnapshot);
+        } else if (computeLogits) {
+          // Fuse finalHc + lm_head + argmax + readback32 directly into Layer 39's submit!
+          this._encodeFinalLogits(encNext, B, logitsLastOnly);
         }
         this.device.queue.submit([encNext.finish()]);
+        if (rExp.uploadStageEntry) {
+          rExp.uploadStageEntry.pendingMap = rExp.uploadStageEntry.buf.mapAsync(GPUMapMode.WRITE);
+        }
+        prof.submitMs += (performance.now() - tSub0);
       }
-      if (!computeLogits) {
-        await this.device.queue.onSubmittedWorkDone();
-      }
+      prof.passes += 1;
+      prof.tokens += B;
+      prof.totalMs += (performance.now() - t0);
     } else {
       // UMA_RESIDENT Fast Path (100% unchanged zero-CPU-sync routed MoE!)
       // 2. Submit 1: Batched Embed + Layer 0 (overlaps with upfront batched OPFS PLE lookup!)
@@ -1675,48 +2405,11 @@ export class UmaResidentEngine {
     let maxLogits = null;
 
     if (computeLogits) {
-      const encFinal = this.device.createCommandEncoder();
-      if (logitsLastOnly && B > 1) {
-        encFinal.copyBufferToBuffer(this.scratch.hyperA, (B - 1) * hcH * 4, this.scratch.finalLastHyper, 0, hcH * 4);
-        const p = encFinal.beginComputePass();
-        p.setPipeline(this.pipelines.get('rmsnorm'));
-        p.setBindGroup(0, this.finalHc.rmsLastBg);
-        p.dispatchWorkgroups(HC);
-        p.setPipeline(this.finalHc.downOp.pipes[1]);
-        p.setBindGroup(0, this.finalHc.downOp.bg);
-        p.dispatchWorkgroups(this.finalHc.downOp.gx);
-        p.setPipeline(this.pipelines.get('hc_up_final_b1'));
-        p.setBindGroup(0, this.finalHc.upBg);
-        p.dispatchWorkgroups(Math.ceil(H / 4));
-        p.setPipeline(this.lmHeadOp.pipes[1]);
-        p.setBindGroup(0, this.lmHeadOp.bg);
-        p.dispatchWorkgroups(this.lmHeadOp.gx);
-        p.setPipeline(this.pipelines.get('argmax'));
-        p.setBindGroup(0, this.argmaxBg);
-        p.dispatchWorkgroups(1);
-        p.end();
-        encFinal.copyBufferToBuffer(this.scratch.argmaxOut, 0, this.scratch.readback32, 0, 8);
-      } else {
-        const p = encFinal.beginComputePass();
-        p.setPipeline(this.pipelines.get('rmsnorm'));
-        p.setBindGroup(0, this.finalHc.rmsBg);
-        p.dispatchWorkgroups(B * HC);
-        p.setPipeline(this.finalHc.downOp.pipes[B]);
-        p.setBindGroup(0, this.finalHc.downOp.bg);
-        p.dispatchWorkgroups(this.finalHc.downOp.gx);
-        p.setPipeline(this.pipelines.get(`hc_up_final_b${B}`));
-        p.setBindGroup(0, this.finalHc.upBg);
-        p.dispatchWorkgroups(Math.ceil(H / 4));
-        p.setPipeline(this.lmHeadOp.pipes[B]);
-        p.setBindGroup(0, this.lmHeadOp.bg);
-        p.dispatchWorkgroups(this.lmHeadOp.gx);
-        p.setPipeline(this.pipelines.get('argmax'));
-        p.setBindGroup(0, this.argmaxBg);
-        p.dispatchWorkgroups(B);
-        p.end();
-        encFinal.copyBufferToBuffer(this.scratch.argmaxOut, 0, this.scratch.readback32, 0, B * 8);
+      if (!this.isPooledMode) {
+        const encFinal = this.device.createCommandEncoder();
+        this._encodeFinalLogits(encFinal, B, logitsLastOnly);
+        this.device.queue.submit([encFinal.finish()]);
       }
-      this.device.queue.submit([encFinal.finish()]);
       if (onTrace) {
         await this.device.queue.onSubmittedWorkDone();
         await onTrace(`pos=${basePos} B=${B} final+lm_head done, awaiting mapAsync`);
@@ -1754,6 +2447,52 @@ export class UmaResidentEngine {
       pleUniqueReads: pleRes && pleRes.uniqueReads !== undefined ? pleRes.uniqueReads : (pleRes?.mode === 'opfs' ? 16 : 0),
       pleMode: pleRes ? pleRes.mode : 'bypass',
     };
+  }
+
+  // Encodes final Hyper-Connection mixer + lm_head + argmax + readback32 copy into an existing CommandEncoder.
+  _encodeFinalLogits(encFinal, B, logitsLastOnly) {
+    const { hiddenSize: H, hcCount: HC } = this.cfg;
+    const hcH = HC * H;
+    if (logitsLastOnly && B > 1) {
+      encFinal.copyBufferToBuffer(this.scratch.hyperA, (B - 1) * hcH * 4, this.scratch.finalLastHyper, 0, hcH * 4);
+      const p = encFinal.beginComputePass();
+      p.setPipeline(this.pipelines.get('rmsnorm'));
+      p.setBindGroup(0, this.finalHc.rmsLastBg);
+      p.dispatchWorkgroups(HC);
+      p.setPipeline(this.finalHc.downOp.pipes[1]);
+      p.setBindGroup(0, this.finalHc.downOp.bg);
+      p.dispatchWorkgroups(this.finalHc.downOp.gx);
+      p.setPipeline(this.pipelines.get('hc_up_final_b1'));
+      p.setBindGroup(0, this.finalHc.upBg);
+      p.dispatchWorkgroups(Math.ceil(H / 4));
+      p.setPipeline(this.lmHeadOp.pipes[1]);
+      p.setBindGroup(0, this.lmHeadOp.bg);
+      p.dispatchWorkgroups(this.lmHeadOp.gx);
+      p.setPipeline(this.pipelines.get('argmax'));
+      p.setBindGroup(0, this.argmaxBg);
+      p.dispatchWorkgroups(1);
+      p.end();
+      encFinal.copyBufferToBuffer(this.scratch.argmaxOut, 0, this.scratch.readback32, 0, 8);
+    } else {
+      const p = encFinal.beginComputePass();
+      p.setPipeline(this.pipelines.get('rmsnorm'));
+      p.setBindGroup(0, this.finalHc.rmsBg);
+      p.dispatchWorkgroups(B * HC);
+      p.setPipeline(this.finalHc.downOp.pipes[B]);
+      p.setBindGroup(0, this.finalHc.downOp.bg);
+      p.dispatchWorkgroups(this.finalHc.downOp.gx);
+      p.setPipeline(this.pipelines.get(`hc_up_final_b${B}`));
+      p.setBindGroup(0, this.finalHc.upBg);
+      p.dispatchWorkgroups(Math.ceil(H / 4));
+      p.setPipeline(this.lmHeadOp.pipes[B]);
+      p.setBindGroup(0, this.lmHeadOp.bg);
+      p.dispatchWorkgroups(this.lmHeadOp.gx);
+      p.setPipeline(this.pipelines.get('argmax'));
+      p.setBindGroup(0, this.argmaxBg);
+      p.dispatchWorkgroups(B);
+      p.end();
+      encFinal.copyBufferToBuffer(this.scratch.argmaxOut, 0, this.scratch.readback32, 0, B * 8);
+    }
   }
 
   // Exact single-token B = 1 decode step (100% compatible with M3-A & M3-B baseline!)
@@ -1806,7 +2545,6 @@ export class UmaResidentEngine {
       }
     }
     this.device.queue.submit([enc.finish()]);
-    await this.device.queue.onSubmittedWorkDone();
     return performance.now() - t0;
   }
 
@@ -1913,8 +2651,6 @@ export class UmaResidentEngine {
       nextToken = dv.getUint32(0, true);
       maxLogit = dv.getFloat32(4, true);
       sc.readback32.unmap();
-    } else {
-      await this.device.queue.onSubmittedWorkDone();
     }
 
     return { nextToken, maxLogit, stepMs: performance.now() - t0 };
@@ -1994,7 +2730,8 @@ export class UmaResidentEngine {
     }
     const prefillMs = performance.now() - tPrefill0;
 
-    // 2. Decode Loop
+    // 2. Decode Loop (reset per-pass micro-profiler so breakdown measures pure decode passes)
+    this.resetStepProfile();
     const tDecode0 = performance.now();
     const genIds = [];
     let verifyPasses = 0;
@@ -2188,7 +2925,9 @@ export class UmaResidentEngine {
         : 0,
       bytesSavedGpuUploadMiB: Number((this.cpuCoexecStats.bytesSavedGpuUpload / (1024 * 1024)).toFixed(2)),
     };
-    return { cache, worker, cpuCoexec };
+    const hostRamCache = this.hostRamCache ? this.hostRamCache.stats() : null;
+    const stepProfile = this.getStepProfileSummary();
+    return { cache, hostRamCache, stepProfile, worker, cpuCoexec };
   }
 
   async resetCache() {
@@ -2200,10 +2939,16 @@ export class UmaResidentEngine {
     this.cpuCoexecStats.batchesExecuted = 0;
     this.cpuCoexecStats.totalMs = 0;
     this.cpuCoexecStats.bytesSavedGpuUpload = 0;
+    if (this.hostRamCache) this.hostRamCache.clear();
     if (this.expertClient) await this.expertClient.resetStats();
   }
 
   async destroy() {
+    if (this.hostRamCache) {
+      this.hostRamCache.clear();
+      this.hostRamCache = null;
+    }
+    this._cpuCoexecUploadF32 = null;
     if (this.cpuCoexecScratch) {
       try { this.mod._free(this.cpuCoexecScratch.pWeights); } catch { /* ignore */ }
       try { this.mod._free(this.cpuCoexecScratch.pX); } catch { /* ignore */ }
@@ -2224,6 +2969,12 @@ export class UmaResidentEngine {
       this.pCacheMeta = 0;
     }
     if (this.expertPool) {
+      for (const ring of [this.expertPool.uploadRingSmall, this.expertPool.uploadRingMed]) {
+        if (!ring) continue;
+        for (const st of ring) {
+          try { st.buf?.destroy(); } catch { /* ignore */ }
+        }
+      }
       for (const ch of this.expertPool.chunks) {
         try { ch.buf?.destroy(); } catch { /* ignore */ }
         try { ch.worklistBuf?.destroy(); } catch { /* ignore */ }

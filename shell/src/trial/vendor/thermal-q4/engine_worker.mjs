@@ -54,8 +54,8 @@ async function acquireWebGpuDevice() {
   if (hasSubgroups) requiredFeatures.push('subgroups');
 
   const reqLimits = {
-    maxBufferSize: Math.min(adapter.limits.maxBufferSize, 512 * 1024 * 1024),
-    maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 512 * 1024 * 1024),
+    maxBufferSize: Math.min(adapter.limits.maxBufferSize, 2048 * 1024 * 1024),
+    maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 2048 * 1024 * 1024),
   };
 
   device = await adapter.requestDevice({ requiredFeatures, requiredLimits: reqLimits });
@@ -128,6 +128,7 @@ async function handleInit(payload) {
     cacheDirName = 'thermal-q4-qwen4-35b-a3b',
     executionMode = 'AUTO', // 'AUTO' | 'UMA_RESIDENT' | 'DISCRETE_VRAM_LRU' | 'LOW_MEM_STREAM'
     expertCacheMiB = null,
+    hostRamCacheMiB = null,
     expertSourceMode = null,
     useOpfs = true,
     verifyOpfsShards = true,
@@ -234,6 +235,7 @@ async function handleInit(payload) {
     useOpfs: Boolean(useOpfs && (resolvedMode === 'UMA_RESIDENT' || expertSourceMode === 'opfs')),
     executionMode: resolvedMode,
     expertCacheMiB,
+    hostRamCacheMiB,
     expertSourceMode: expertSourceMode || (useOpfs && resolvedMode === 'UMA_RESIDENT' ? 'opfs' : 'http'),
     enableMtp: wantMtp,
     enableCpuCoexec,

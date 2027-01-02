@@ -74,3 +74,27 @@ Append-only record of verified implementation facts, platform/security quirks, e
 - **Live Chromium Verification (`0` console errors on both origins):**
   - **Desktop (`http://127.0.0.1:7796`):** Verified topbar badge `"workspace-write · partial"`, Settings → Permissions card `"OS Isolation: PARTIAL · windows-job+restricted-token"` (`Tree-kill: ✓ · Env scrub: ✓ · Net: ✕ · FS: ✕`), Paste Guard (`hf_••••ceM` → `$HF_TOKEN`), Keys reload persistence, toggle, and delete.
   - **Online `/try/` (`http://127.0.0.1:7797/thermal/try/`):** Verified `"workspace-write · partial"`, Paste Guard (`ghp••••321` → `$GITHUB_TOKEN`), Keys backend `"IndexedDB · Web Crypto AES-GCM (Non-extractable)"`, Session-only toggle, reload persistence in IndexedDB, zero secret files in VFS, and delete.
+
+---
+
+## `/try/` Hugging Face Shards + `PHP Flow Studio` `#/embed` Preview & Full-Stack RTX 4060 E2E (`dev`, target `v0.1.2`, 2027-01-02)
+
+### 1. What Changed (Strictly Inside `shell/src/trial/` + Trial-Only Inspector Tab)
+- **Public HF Hub Default Shards (`shell/src/trial/thermal_q4_engine.ts`):** Set `THERMAL_Q4_DEFAULT_BASE_URL` to `https://huggingface.co/dawenwenL/Qwen4-35B-A3B-Thermal-Q4/resolve/main` (keeping local HTTP Range mirror override in Settings), updated vendored `@upwardops/thermal-q4` from `DwwLSM/thermal-q4` `dev` (`944329c`, with Tier-2 Host RAM cache, `K_SPLIT=16` GEMV, grouped MoE, and 2-tier staging ring), defaulted `reasoningEffort: "none"` (preventing `<think>` token exhaustion in short agent turns), and raised `maxKvTokens` to `4096`.
+- **`PHP Flow Studio` `#/embed` Bridge & Visible Preview Panel (`shell/src/trial/php_preview_bridge.ts`, `shell/src/trial/browser_backend.ts`, `shell/src/components/inspector.ts`, `shell/src/main.ts`):**
+  - Mounted a persistent `#thermal-php-preview-layer` overlay aligned over `#php-preview-host` in the trial-only Inspector **Preview** tab (`URL`, `Go`, `Lint`, `Reset DB`, HTTP/PHP/JS/SQL badges) so UI re-renders never reload PHP-Wasm.
+  - Added compact agent tools (`php_lint`, `php_db`, `browser_action`, plus direct aliases) and real `php -l` acceptance execution in `run_cmd` (strictly returning `exit_code: 1` if zero `.php` files exist).
+  - Maintained strict secret isolation: filters `.git/*`, `.thermal/*`, `proposal.md`, `plan.md`, never passes `BrowserSecretVault` values to the embed bridge, and runs user-site HTML inside an opaque-origin `<iframe srcDoc sandbox="allow-scripts allow-forms">` (`window.indexedDB.open(...)` throws `SecurityError`).
+  - Caught & fixed a real PHP 8.3 compatibility gap during live E2E (`Uncaught Error: Call to undefined function StudioApp\mysqli_report()` -> added `mysqli_report()`, `MYSQLI_REPORT_*`, and `mysqli_sql_exception` to `DwwLSM/php-flow-studio` `dev` @ `fdc0840`).
+
+### 2. Build Hygiene & Full-Stack RTX 4060 E2E Verification
+- **Builds & Desktop Isolation Audit:**
+  - `npm --prefix shell run typecheck`: `0` errors.
+  - Desktop `npm --prefix shell run build` (`shell/dist/`): `182 ms`, `14` modules, `index.js` = `119.14 kB` (`28.61 kB` gzip); verified **`0` `.wasm` files** and **`0` references** to `php_preview`, `php-flow-studio`, `php-embed`, `php_lint`, `php_db`, `browser_action`, `huggingface.co`, `BrowserSecretVault`, `engine_worker`, `expert_worker`, `ple_worker`, `thermal-q4-st`, `thermal-q4-mt`, `php_engine`, or `@mlc-ai`.
+  - Trial `npm --prefix shell run build:trial` (`site/try/`): `3.91 s`, `engine_worker` = `155.20 kB`, `thermal-q4-st.wasm` = `518.74 kB` (`122.75 kB` gzip).
+- **Live 100%-Browser Full-Stack E2E Proof (RTX 4060 Laptop `nvidia/lovelace` + Chrome Headless WebGPU):**
+  1. Verified fresh default `thermal-q4-webgpu` `base_url` = `https://huggingface.co/dawenwenL/Qwen4-35B-A3B-Thermal-Q4/resolve/main` and stored canary secret in `indexeddb-aes-gcm-non-extractable` Secret Vault.
+  2. Loaded `@upwardops/thermal-q4` (`Qwen4-35B-A3B-Q4B`, `DISCRETE_VRAM_LRU`, `WASM-ST`, `PLE=opfs`) in **`9.0 s`** via local Range mirror override.
+  3. Executed `Thermal /try/`'s real Proposal → Plan → VerifyPlan → ApprovePlan (**Executing**) loop powered live by `Thermal-Q4`: **`3` turns** (`read_file` × 4 → `write_file` × 4 → `php -l` acceptance `exit_code: 0`), `7,755` input / `1,264` output tokens, **`0` rejections**, **`0` escalations**, `phase: "Completed"`, creating `index.php`, `about.php`, `style.css`, and `app.js`.
+  4. Verified visible Inspector → Preview overlay (`previewVisible: true`), `php_lint` (`No syntax errors detected` on both PHP files), `GET /index.php` (`status: 200`, `0` PHP/JS errors), form `POST` (`"Ship Thermal-Q4 on RTX 4060"`) → PRG redirect `/index.php?added=1` + JS `fetch('/index.php?api=1')` (`"Count: 1"`), `db_inspect` + `db_query` (`sqlRowCount: 1`), multi-route click `/about.php` (`"About Tasks"`) → `/index.php` persistence (`0` PHP/JS/page errors), strict Secret Vault isolation (`idbIsolation: "BLOCKED:SecurityError"`, `canaryLeaked: false`), and valid PKZIP workspace export (`6,774 B`, `zipMagic: true`, all 4 files present, `zipHasCanary: false`).
+

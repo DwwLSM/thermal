@@ -3,7 +3,8 @@ import type { WebGpuStatus } from "../types";
 
 export const THERMAL_Q4_PROVIDER_ID = "thermal-q4-webgpu";
 export const THERMAL_Q4_DEFAULT_MODEL = "Qwen4-35B-A3B-Q4B";
-export const THERMAL_Q4_DEFAULT_BASE_URL = "http://127.0.0.1:8791/packed-q4b";
+export const THERMAL_Q4_DEFAULT_BASE_URL =
+  "https://huggingface.co/dawenwenL/Qwen4-35B-A3B-Thermal-Q4/resolve/main";
 
 type ThermalQ4Module = typeof import("./vendor/thermal-q4/index.mjs");
 type ThermalQ4EngineInstance = ReturnType<ThermalQ4Module["createThermalQ4Engine"]>;
@@ -185,6 +186,7 @@ export class ThermalQ4BrowserEngine {
           verifyOpfsShards: true,
           syncNgramMode: options.syncNgramMode ?? "background",
           preferPthreads: true,
+          maxKvTokens: 4096,
         });
 
         const wasm = (res.wasm as { variant?: string; hasPthreads?: boolean } | undefined) ?? {};
@@ -259,6 +261,7 @@ export class ThermalQ4BrowserEngine {
       tools?: Record<string, unknown>[];
       maxTokens?: number;
       temperature?: number;
+      reasoningEffort?: "none" | "low" | "medium" | "high";
       signal?: AbortSignal;
       onTextDelta?: (delta: string) => void;
       onReasoningDelta?: (delta: string) => void;
@@ -288,7 +291,7 @@ export class ThermalQ4BrowserEngine {
           stream: true,
           max_tokens: options.maxTokens ?? 1600,
           temperature: options.temperature ?? 0.2,
-          reasoning_effort: "medium",
+          reasoning_effort: options.reasoningEffort ?? "none",
         },
         options.signal ? { signal: options.signal } : undefined
       );

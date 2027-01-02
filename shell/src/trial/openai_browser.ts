@@ -167,7 +167,7 @@ export function defaultTrialSettings(): BrowserTrialSettings {
     l2_model: WEBGPU_DEFAULT_MODEL,
     planner_tier: "L2",
     permissions: {
-      executing_allowlist: ["node", "npm test", "test", "check", "git status", "git diff", "ls"],
+      executing_allowlist: ["node", "npm test", "test", "check", "php", "git status", "git diff", "ls"],
       deny_patterns: [],
       ask_patterns: [],
       execution_mode: "workspace-write",

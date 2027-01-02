@@ -26,6 +26,7 @@ import type {
   LayoutMode,
   LocalEngineStatus,
   MaskedUserConfig,
+  PhpPreviewStatus,
   SandboxInfoReply,
   SecretMetadata,
   SessionState,
@@ -63,6 +64,7 @@ class ThermalWorkbenchApp {
   // Online web build state (WebGPU, Thermal-Q4 & Local Engine Bridge)
   private webGpuStatus: WebGpuStatus | null = null;
   private thermalQ4Status: WebGpuStatus | null = null;
+  private phpPreviewStatus: PhpPreviewStatus | null = null;
   private localEngineStatus: LocalEngineStatus | null = null;
   private localEngineUrlDraft = "http://127.0.0.1:7788";
   private localEngineConnecting = false;
@@ -187,6 +189,18 @@ class ThermalWorkbenchApp {
             this.render();
           }
         });
+      }
+      if (isTrialMode && this.api.subscribePhpPreview) {
+        this.api.subscribePhpPreview((st) => {
+          this.phpPreviewStatus = st;
+          if (this.insp.open && this.insp.tab === "preview") {
+            this.render();
+          }
+        });
+        window.addEventListener("resize", () => this.syncPhpPreviewOverlay());
+      }
+      if (isTrialMode) {
+        (window as unknown as Record<string, unknown>).__THERMAL_TRIAL_BACKEND__ = this.api;
       }
       await this.reloadAllFromBackend();
     } catch (err) {
@@ -446,6 +460,16 @@ class ThermalWorkbenchApp {
       void this.refreshWorkspaceTree("").then(() => this.refreshWorkspaceGit()).then(() => this.render());
     }
     this.render();
+  }
+
+  private syncPhpPreviewOverlay(): void {
+    if (!isTrialMode || !this.api?.positionPhpPreview) return;
+    const modalBlocking = this.settingsOpen || this.keysOpen || this.paletteOpen;
+    const hostEl =
+      !modalBlocking && this.insp.open && this.insp.tab === "preview"
+        ? this.root.querySelector<HTMLElement>("#php-preview-host")
+        : null;
+    this.api.positionPhpPreview(hostEl);
   }
 
   private openSettings(tab: SettingsTab = "models"): void {
@@ -1075,6 +1099,7 @@ class ThermalWorkbenchApp {
       state: this.state,
       events: this.events,
       isTrial: isTrialMode,
+      phpPreviewStatus: isTrialMode ? this.phpPreviewStatus : null,
     });
 
     const settingsHtml =
@@ -1133,6 +1158,9 @@ class ThermalWorkbenchApp {
     `;
 
     this.bindDomEvents();
+    if (isTrialMode) {
+      this.syncPhpPreviewOverlay();
+    }
 
     // Restore scroll or auto-scroll feeds to bottom
     for (const id of ["main-feed-scroll", "intent-feed-scroll", "exec-feed-scroll"]) {
@@ -1391,11 +1419,47 @@ class ThermalWorkbenchApp {
     this.root.querySelectorAll<HTMLElement>("[data-insp-tab]").forEach((el) => {
       el.addEventListener("click", () => {
         const t = el.dataset.inspTab;
-        if (t === "files" || t === "docs" || t === "trajectory") {
+        if (t === "files" || t === "docs" || t === "trajectory" || (isTrialMode && t === "preview")) {
           this.openInspector(t);
+          if (isTrialMode && t === "preview" && this.api.syncAndGotoPhpPreview) {
+            void this.api.syncAndGotoPhpPreview(this.phpPreviewStatus?.url || "/index.php").catch(() => {});
+          }
         }
       });
     });
+    if (isTrialMode) {
+      this.root.querySelector("#form-php-preview-url")?.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const input = this.root.querySelector<HTMLInputElement>("#input-php-preview-url");
+        const url = input?.value?.trim() || "/index.php";
+        if (this.api.syncAndGotoPhpPreview) {
+          void this.api.syncAndGotoPhpPreview(url).catch((err) => {
+            this.showToast(`PHP preview error: ${String(err)}`, true);
+          });
+        }
+      });
+      this.root.querySelector("#btn-php-preview-lint")?.addEventListener("click", async () => {
+        if (!this.api.lintPhpPreview) return;
+        try {
+          const res = await this.api.lintPhpPreview();
+          this.showToast(res.ok ? "PHP lint passed (0 syntax errors)." : "PHP lint reported syntax errors.", !res.ok);
+        } catch (err) {
+          this.showToast(`PHP lint failed: ${String(err)}`, true);
+        }
+      });
+      this.root.querySelector("#btn-php-preview-reset-db")?.addEventListener("click", async () => {
+        if (!this.api.resetPhpPreviewDb) return;
+        try {
+          await this.api.resetPhpPreviewDb();
+          this.showToast("Isolated preview SQLite DB reset.");
+          if (this.api.syncAndGotoPhpPreview) {
+            await this.api.syncAndGotoPhpPreview(this.phpPreviewStatus?.url || "/index.php");
+          }
+        } catch (err) {
+          this.showToast(`DB reset failed: ${String(err)}`, true);
+        }
+      });
+    }
     this.root.querySelector("#btn-files-mode")?.addEventListener("click", () => {
       this.insp.showGitDiff = false;
       this.render();

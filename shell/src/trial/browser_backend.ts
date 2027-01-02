@@ -7,6 +7,7 @@ import type {
   EventRecord,
   IntentAuditState,
   IntentChatMessage,
+  PhpPreviewStatus,
   PreFilterState,
   RunTelemetry,
   SandboxInfoReply,
@@ -62,6 +63,7 @@ import {
   THERMAL_Q4_PROVIDER_ID,
   ThermalQ4BrowserEngine,
 } from "./thermal_q4_engine";
+import { PhpPreviewBridge } from "./php_preview_bridge";
 import { buildZipBlob } from "./zip";
 
 const L1_SYSTEM_PROMPT = [
@@ -219,6 +221,51 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     },
   };
 
+  const phpTools = [
+    {
+      type: "function",
+      function: {
+        name: "php_lint",
+        description: "Sync VFS and run php -l syntax check (optional path; omits path to lint all .php files).",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "php_db",
+        description: "Inspect, query, or reset the isolated preview SQLite database.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["inspect", "query", "reset"] },
+            sql: { type: "string" },
+            dbId: { type: "string" },
+          },
+          required: ["action"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "browser_action",
+        description: "Drive the live PHP preview iframe: goto(url), click(selector), fill(selector,value), submit(selector?), snapshot(), eval(expression).",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["goto", "click", "fill", "submit", "snapshot", "eval"] },
+            url: { type: "string" },
+            selector: { type: "string" },
+            value: { type: "string" },
+            expression: { type: "string" },
+          },
+          required: ["action"],
+        },
+      },
+    },
+  ];
+
   if (tier === "L1") {
     // Physically omit update_plan for L1
     return [
@@ -229,6 +276,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
       editFile,
       writeFile,
       runCmd,
+      ...phpTools,
       {
         type: "function",
         function: {
@@ -256,6 +304,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     editFile,
     writeFile,
     runCmd,
+    ...phpTools,
     {
       type: "function",
       function: {
@@ -302,6 +351,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private readonly vault: BrowserSecretVault;
   private readonly webllm: WebLlmBrowserEngine;
   private readonly thermalQ4: ThermalQ4BrowserEngine;
+  private readonly phpPreview: PhpPreviewBridge;
   private recentWorkspaces: string[];
   private initPromise: Promise<void>;
   private activeAbort: AbortController | null = null;
@@ -345,6 +395,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     );
     this.webllm = new WebLlmBrowserEngine();
     this.thermalQ4 = new ThermalQ4BrowserEngine();
+    this.phpPreview = new PhpPreviewBridge();
     this.recentWorkspaces = ["vfs://starter-calc"];
     this.tier = this.settings.planner_tier;
     this.initPromise = this.hydrateSessions();
@@ -440,7 +491,11 @@ export class BrowserTrialBackend implements ThermalBackend {
     return this.thermalQ4.subscribe(cb);
   }
 
-  async loadThermalQ4Model(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus> {
+  async loadThermalQ4Model(options?: {
+    baseUrl?: string;
+    modelId?: string;
+    syncNgramMode?: "eager" | "background" | "skip" | "bypass";
+  }): Promise<WebGpuStatus> {
     const prov = this.settings.providers.find((p) => p.id === THERMAL_Q4_PROVIDER_ID);
     const baseUrl = options?.baseUrl?.trim() || prov?.base_url || THERMAL_Q4_DEFAULT_BASE_URL;
     const modelId = options?.modelId?.trim() || prov?.models[0] || THERMAL_Q4_DEFAULT_MODEL;
@@ -448,7 +503,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       prov.base_url = baseUrl;
       saveTrialSettings(this.settings);
     }
-    return this.thermalQ4.loadModel({ baseUrl, modelId });
+    return this.thermalQ4.loadModel({ baseUrl, modelId, syncNgramMode: options?.syncNgramMode });
   }
 
   async unloadThermalQ4Model(): Promise<WebGpuStatus> {
@@ -1980,7 +2035,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           });
           return;
         }
-        const autoCheck = await this.runtime.runCmd("Executing", { command: acceptance });
+        const autoCheck = await this.executeBrowserCmd("Executing", acceptance);
         const code = Number(autoCheck.data?.exit_code ?? 1);
         this.emit("execution", "verification_result", {
           command: acceptance,
@@ -2026,7 +2081,7 @@ export class BrowserTrialBackend implements ThermalBackend {
         } else if (name === "write_file") {
           toolOut = await this.runtime.writeFile("Executing", activeTier, args);
         } else if (name === "run_cmd") {
-          toolOut = await this.runtime.runCmd("Executing", args);
+          toolOut = await this.executeBrowserCmd("Executing", String(args.command ?? ""), args);
           if (toolOut.ok) {
             const code = Number(toolOut.data?.exit_code ?? 1);
             lastVerifyExit = code;
@@ -2038,6 +2093,23 @@ export class BrowserTrialBackend implements ThermalBackend {
               duration_ms: toolOut.data?.duration_ms ?? 0,
             });
           }
+        } else if (
+          name === "php_sync" ||
+          name === "php_lint" ||
+          name === "php_request" ||
+          name === "php_db" ||
+          name === "db_inspect" ||
+          name === "db_query" ||
+          name === "db_reset" ||
+          name === "browser_action" ||
+          name === "browser_goto" ||
+          name === "browser_click" ||
+          name === "browser_fill" ||
+          name === "browser_submit" ||
+          name === "browser_snapshot" ||
+          name === "browser_eval"
+        ) {
+          toolOut = await this.callPhpPreviewTool(name, args);
         } else if (name === "escalate") {
           const esc = this.runtime.escalate(activeTier, args);
           toolOut = esc.result;
@@ -2307,5 +2379,202 @@ export class BrowserTrialBackend implements ThermalBackend {
       filename: `${slug}-thermal.zip`,
       blob: buildZipBlob(this.vfs.snapshotAll()),
     };
+  }
+
+  // ------------------------------------------------------------------
+  // PHP Flow Studio #/embed Live Preview & Browser-Automation Bridge
+  // ------------------------------------------------------------------
+
+  private vfsFilesRecord(): Record<string, string> {
+    return Object.fromEntries(this.vfs.snapshotAll());
+  }
+
+  private async executeBrowserCmd(
+    phase: "Planning" | "Executing",
+    command: string,
+    rawArgs?: Record<string, unknown>
+  ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+    const trimmed = command.trim();
+    if (phase === "Executing" && /^php(?:\s+-l|\s+--lint)?(?:\s+[\w./-]+)?$/i.test(trimmed)) {
+      const t0 = performance.now();
+      const parts = trimmed.split(/\s+/);
+      const fileArg = parts.find((p, i) => i > 0 && !p.startsWith("-"));
+      try {
+        const lintRes = await this.phpPreview.lint(this.vfsFilesRecord(), fileArg);
+        const results = Array.isArray(lintRes.results)
+          ? (lintRes.results as Array<{ file?: string; ok?: boolean; output?: string }>)
+          : [];
+        if (results.length === 0) {
+          return {
+            ok: true,
+            data: {
+              exit_code: 1,
+              stdout: "",
+              stderr: "No .php files found in workspace to lint.",
+              duration_ms: Math.round(performance.now() - t0),
+            },
+          };
+        }
+        const ok = Boolean(lintRes.ok);
+        const stdout = results
+          .filter((r) => r.ok)
+          .map((r) => `No syntax errors detected in ${r.file || ""}`)
+          .join("\n");
+        const stderr = results
+          .filter((r) => !r.ok)
+          .map((r) => `${r.file || ""}: ${r.output || "Syntax error"}`)
+          .join("\n");
+        return {
+          ok: true,
+          data: {
+            exit_code: ok ? 0 : 1,
+            stdout: this.vault.redactString(stdout || (ok ? "PHP lint OK" : "")),
+            stderr: this.vault.redactString(stderr),
+            duration_ms: Math.round(performance.now() - t0),
+          },
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          data: {
+            exit_code: 1,
+            stdout: "",
+            stderr: err instanceof Error ? err.message : String(err),
+            duration_ms: Math.round(performance.now() - t0),
+          },
+        };
+      }
+    }
+    return this.runtime.runCmd(phase, rawArgs ?? { command });
+  }
+
+  getPhpPreviewStatus(): PhpPreviewStatus {
+    return this.phpPreview.getStatus();
+  }
+
+  subscribePhpPreview(cb: (status: PhpPreviewStatus) => void): () => void {
+    return this.phpPreview.subscribe(cb);
+  }
+
+  positionPhpPreview(hostEl: HTMLElement | null): void {
+    this.phpPreview.positionOverHost(hostEl);
+  }
+
+  setPhpEmbedUrl(url: string): void {
+    this.phpPreview.setEmbedUrl(url);
+  }
+
+  async syncAndGotoPhpPreview(url?: string): Promise<Record<string, unknown>> {
+    return this.phpPreview.goto(this.vfsFilesRecord(), { url });
+  }
+
+  async lintPhpPreview(path?: string): Promise<Record<string, unknown>> {
+    return this.phpPreview.lint(this.vfsFilesRecord(), path);
+  }
+
+  async inspectPhpPreviewDb(): Promise<unknown> {
+    return this.phpPreview.inspectDb();
+  }
+
+  async resetPhpPreviewDb(): Promise<Record<string, unknown>> {
+    return this.phpPreview.resetDb();
+  }
+
+  async callPhpPreviewTool(
+    tool: string,
+    args: Record<string, unknown> = {}
+  ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+    try {
+      const files = this.vfsFilesRecord();
+      let res: unknown;
+      switch (tool) {
+        case "php_sync":
+          res = await this.phpPreview.syncVfsFiles(files);
+          break;
+        case "php_lint":
+          res = await this.phpPreview.lint(files, typeof args.path === "string" ? args.path : undefined);
+          break;
+        case "php_request":
+          res = await this.phpPreview.request(files, {
+            method: typeof args.method === "string" ? args.method : "GET",
+            path: typeof args.path === "string" ? args.path : "/index.php",
+            post: Array.isArray(args.post) ? (args.post as [string, string][]) : undefined,
+          });
+          break;
+        case "php_db": {
+          const act = String(args.action || "inspect");
+          if (act === "query") {
+            res = await this.phpPreview.runSql(
+              String(args.sql ?? ""),
+              typeof args.dbId === "string" ? args.dbId : undefined
+            );
+          } else if (act === "reset") {
+            res = await this.phpPreview.resetDb();
+          } else {
+            res = { databases: await this.phpPreview.inspectDb() };
+          }
+          break;
+        }
+        case "browser_action": {
+          const act = String(args.action || "snapshot");
+          if (act === "goto") {
+            res = await this.phpPreview.goto(files, {
+              url: typeof args.url === "string" ? args.url : "/index.php",
+            });
+          } else if (act === "click") {
+            res = await this.phpPreview.click(String(args.selector ?? ""));
+          } else if (act === "fill") {
+            res = await this.phpPreview.fill(String(args.selector ?? ""), String(args.value ?? ""));
+          } else if (act === "submit") {
+            res = await this.phpPreview.submit(typeof args.selector === "string" ? args.selector : undefined);
+          } else if (act === "eval") {
+            res = await this.phpPreview.evalInPreview(String(args.expression ?? ""));
+          } else {
+            res = await this.phpPreview.snapshot({ includeHtml: Boolean(args.includeHtml) });
+          }
+          break;
+        }
+        case "db_inspect":
+          res = { databases: await this.phpPreview.inspectDb() };
+          break;
+        case "db_query":
+          res = await this.phpPreview.runSql(
+            String(args.sql ?? ""),
+            typeof args.dbId === "string" ? args.dbId : undefined
+          );
+          break;
+        case "db_reset":
+          res = await this.phpPreview.resetDb();
+          break;
+        case "browser_goto":
+          res = await this.phpPreview.goto(files, {
+            url: typeof args.url === "string" ? args.url : "/index.php",
+            method: typeof args.method === "string" ? args.method : "GET",
+          });
+          break;
+        case "browser_click":
+          res = await this.phpPreview.click(String(args.selector ?? ""));
+          break;
+        case "browser_fill":
+          res = await this.phpPreview.fill(String(args.selector ?? ""), String(args.value ?? ""));
+          break;
+        case "browser_submit":
+          res = await this.phpPreview.submit(typeof args.selector === "string" ? args.selector : undefined);
+          break;
+        case "browser_snapshot":
+          res = await this.phpPreview.snapshot({ includeHtml: Boolean(args.includeHtml) });
+          break;
+        case "browser_eval":
+          res = await this.phpPreview.evalInPreview(String(args.expression ?? ""));
+          break;
+        default:
+          return { ok: false, error: `Unknown PHP preview tool: ${tool}` };
+      }
+      const data =
+        res && typeof res === "object" ? (res as Record<string, unknown>) : { result: res };
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 }

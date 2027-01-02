@@ -6,6 +6,7 @@ import type {
   ConfigTestReply,
   EventRecord,
   LocalEngineStatus,
+  PhpPreviewStatus,
   SandboxInfoReply,
   SecretsReply,
   SessionLoadReply,
@@ -136,7 +137,11 @@ export class WebWorkbenchBackend implements ThermalBackend {
     return this.browserBackend.subscribeThermalQ4(cb);
   }
 
-  loadThermalQ4Model(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus> {
+  loadThermalQ4Model(options?: {
+    baseUrl?: string;
+    modelId?: string;
+    syncNgramMode?: "eager" | "background" | "skip" | "bypass";
+  }): Promise<WebGpuStatus> {
     return this.browserBackend.loadThermalQ4Model(options);
   }
 
@@ -272,6 +277,38 @@ export class WebWorkbenchBackend implements ThermalBackend {
   }
   exportWorkspaceZip(): Promise<{ filename: string; blob: Blob }> {
     return this.browserBackend.exportWorkspaceZip();
+  }
+
+  // PHP Flow Studio #/embed preview & browser automation bridge (trial mode only)
+  getPhpPreviewStatus(): PhpPreviewStatus {
+    return this.browserBackend.getPhpPreviewStatus();
+  }
+  subscribePhpPreview(cb: (status: PhpPreviewStatus) => void): () => void {
+    return this.browserBackend.subscribePhpPreview(cb);
+  }
+  positionPhpPreview(hostEl: HTMLElement | null): void {
+    this.browserBackend.positionPhpPreview(hostEl);
+  }
+  setPhpEmbedUrl(url: string): void {
+    this.browserBackend.setPhpEmbedUrl(url);
+  }
+  syncAndGotoPhpPreview(url?: string): Promise<Record<string, unknown>> {
+    return this.browserBackend.syncAndGotoPhpPreview(url);
+  }
+  lintPhpPreview(path?: string): Promise<Record<string, unknown>> {
+    return this.browserBackend.lintPhpPreview(path);
+  }
+  inspectPhpPreviewDb(): Promise<unknown> {
+    return this.browserBackend.inspectPhpPreviewDb();
+  }
+  resetPhpPreviewDb(): Promise<Record<string, unknown>> {
+    return this.browserBackend.resetPhpPreviewDb();
+  }
+  callPhpPreviewTool(
+    tool: string,
+    args?: Record<string, unknown>
+  ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+    return this.browserBackend.callPhpPreviewTool(tool, args);
   }
 }
 

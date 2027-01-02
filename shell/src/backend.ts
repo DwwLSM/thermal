@@ -4,6 +4,7 @@ import type {
   ConfigTestReply,
   EventRecord,
   LocalEngineStatus,
+  PhpPreviewStatus,
   SandboxInfoReply,
   SecretsReply,
   SessionLoadReply,
@@ -90,9 +91,24 @@ export interface ThermalBackend {
   unloadWebGpuModel?(): Promise<WebGpuStatus>;
   getThermalQ4Status?(): WebGpuStatus;
   subscribeThermalQ4?(cb: (status: WebGpuStatus) => void): () => void;
-  loadThermalQ4Model?(options?: { baseUrl?: string; modelId?: string }): Promise<WebGpuStatus>;
+  loadThermalQ4Model?(options?: {
+    baseUrl?: string;
+    modelId?: string;
+    syncNgramMode?: "eager" | "background" | "skip" | "bypass";
+  }): Promise<WebGpuStatus>;
   unloadThermalQ4Model?(): Promise<WebGpuStatus>;
   getLocalEngineStatus?(): LocalEngineStatus;
   connectLocalEngine?(url: string): Promise<LocalEngineStatus>;
   disconnectLocalEngine?(): Promise<LocalEngineStatus>;
+
+  // Optional PHP Flow Studio #/embed preview & browser-control hooks (trial mode only)
+  getPhpPreviewStatus?(): PhpPreviewStatus;
+  subscribePhpPreview?(cb: (status: PhpPreviewStatus) => void): () => void;
+  positionPhpPreview?(hostEl: HTMLElement | null): void;
+  setPhpEmbedUrl?(url: string): void;
+  syncAndGotoPhpPreview?(url?: string): Promise<Record<string, unknown>>;
+  lintPhpPreview?(path?: string): Promise<Record<string, unknown>>;
+  inspectPhpPreviewDb?(): Promise<unknown>;
+  resetPhpPreviewDb?(): Promise<Record<string, unknown>>;
+  callPhpPreviewTool?(tool: string, args?: Record<string, unknown>): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }>;
 }
