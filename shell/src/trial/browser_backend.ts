@@ -1582,7 +1582,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       { role: "system", content: L2_SYSTEM_PROMPT },
       {
         role: "user",
-        content: `Inspect this workspace and call draft_plan to produce plan.md.\n\nFiles:\n${filesList}\n\nproposal.md:\n${this.proposalMd}\n\nRemember: plan.md MUST contain exact headings:\n## allowlist\n## cited_files_and_symbols\n## milestones_or_steps\n## acceptance_command\nFor browser JS tests, use 'node tests/test_math.js', 'npm test', or 'check' as the acceptance command.`,
+        content: `Inspect this workspace and call draft_plan to produce plan.md.\n\nFiles:\n${filesList}\n\nproposal.md:\n${this.proposalMd}\n\nRemember: plan.md MUST contain exact headings:\n## allowlist\n## cited_files_and_symbols\n## milestones_or_steps\n## acceptance_command\nIf proposal.md creates brand-new files not yet in Files (for example index.php), do NOT waste turns reading unrelated starter files — call draft_plan immediately and mark new files with \`(new)\` under ## cited_files_and_symbols (e.g. \`- index.php (new)\`). For PHP apps, use \`php -l index.php\` as ## acceptance_command; for browser JS tests, use \`node tests/test_math.js\`, \`npm test\`, or \`check\`.`,
       },
     ];
 

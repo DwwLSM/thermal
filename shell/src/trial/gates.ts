@@ -179,6 +179,8 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
 
     const content = vfs.read(norm);
     if (content === null) {
+      // Allow citing a brand-new file that is explicitly scheduled to be created in ## allowlist
+      if (allowlist.includes(norm)) continue;
       errors.push(`Cited file does not exist in workspace: ${norm}`);
       continue;
     }
