@@ -83,7 +83,7 @@ import { buildZipBlob } from "./zip";
 
 const L1_SYSTEM_PROMPT = [
   "1. Execute only the approved plan.md within the listed file allowlist.",
-  "2. Call read_file before every edit_file or write_file. Never guess file contents.",
+  "2. Call read_file before editing existing files (brand-new files in the allowlist may be created directly with write_file).",
   "3. Cite observed file paths and command outputs; treat unobserved facts as unverified.",
   "4. Never modify plan.md or proposal.md during execution or expand scope.",
   "5. On any premise conflict, blocker, or forced workaround, stop immediately and call escalate.",
@@ -92,8 +92,8 @@ const L1_SYSTEM_PROMPT = [
 
 const L2_SYSTEM_PROMPT = [
   "1. Operate strictly within proposal.md invariants and Non-Goals.",
-  "2. In Planning, inspect the workspace via list_dir/glob/search_repo/read_file and call draft_plan with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command.",
-  "3. In Executing, follow plan.md and call read_file before edit_file or write_file.",
+  "2. In Planning, inspect existing target files as needed and call draft_plan with required sections: ## allowlist, ## cited_files_and_symbols, ## milestones_or_steps, ## acceptance_command (for brand-new files not yet in the workspace, call draft_plan directly).",
+  "3. In Executing, follow plan.md and call read_file before editing existing files.",
   "4. If a premise conflict appears, diagnose root cause from observed files and call update_plan before editing newly needed files.",
   "5. Report completion only with exit code 0 evidence from run_cmd.",
 ].join("\n");
