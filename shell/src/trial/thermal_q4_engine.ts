@@ -192,7 +192,7 @@ export class ThermalQ4BrowserEngine {
           verifyOpfsShards: true,
           syncNgramMode: options.syncNgramMode ?? "background",
           preferPthreads: true,
-          maxKvTokens: 4096,
+          maxKvTokens: 8192,
         });
 
         const wasm = (res.wasm as { variant?: string; hasPthreads?: boolean } | undefined) ?? {};

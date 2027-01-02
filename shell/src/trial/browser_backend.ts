@@ -2125,7 +2125,7 @@ export class BrowserTrialBackend implements ThermalBackend {
           (this.escalation
             ? `\nPrevious L1 Escalation Report:\n${JSON.stringify(this.escalation, null, 2)}\n`
             : "") +
-          `\nRemember: call read_file before edit_file or write_file, and finish by running '${acceptance}' via run_cmd until exit_code is 0.`,
+          `\nRemember: call read_file before editing existing files (for brand-new files in the allowlist you may call write_file directly without reading unrelated starter files), keep code clean and concise, and finish by running '${acceptance}' via run_cmd until exit_code is 0.`,
       },
     ];
 
@@ -2143,7 +2143,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       this.statusMessage = `${activeTier} executing turn ${iter + 1} (${ep.model})…`;
       const res = await this.callModel(ep, messages, {
         tools,
-        maxTokens: 1800,
+        maxTokens: 2800,
         streamKind: "execution",
       });
       if (!res.ok) {
