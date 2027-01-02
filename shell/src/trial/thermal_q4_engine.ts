@@ -339,13 +339,83 @@ export class ThermalQ4BrowserEngine {
         }
       }
 
+      const parsedCalls = [...callsByIdx.values()].filter((c) => c.function.name);
+      let finalContent = content.trim();
+      let finalToolCalls = parsedCalls;
+
+      // Fallback: if the model emitted a raw JSON tool call object in plain text
+      // (e.g. {"name": "draft_plan", "arguments": {...}}) without <tool_call> tags,
+      // extract it into structured OpenAiToolCall entries so Planning & Executing
+      // never treat raw JSON tool calls as markdown body text.
+      if (finalToolCalls.length === 0 && options.tools && options.tools.length > 0 && finalContent.includes('"name"')) {
+        const allowedNames = new Set(
+          options.tools
+            .map((t) => ((t as { function?: { name?: string } }).function?.name ?? "").trim())
+            .filter(Boolean)
+        );
+        const extracted: OpenAiToolCall[] = [];
+        let scanFrom = 0;
+        while (scanFrom < finalContent.length) {
+          const braceStart = finalContent.indexOf("{", scanFrom);
+          if (braceStart < 0) break;
+          let depth = 0;
+          let inStr = false;
+          let esc = false;
+          let braceEnd = -1;
+          for (let i = braceStart; i < finalContent.length; i++) {
+            const ch = finalContent[i]!;
+            if (inStr) {
+              if (esc) {
+                esc = false;
+              } else if (ch === "\\") {
+                esc = true;
+              } else if (ch === '"') {
+                inStr = false;
+              }
+            } else {
+              if (ch === '"') inStr = true;
+              else if (ch === "{") depth++;
+              else if (ch === "}") {
+                depth--;
+                if (depth === 0) {
+                  braceEnd = i;
+                  break;
+                }
+              }
+            }
+          }
+          if (braceEnd < 0) break;
+          const candidate = finalContent.slice(braceStart, braceEnd + 1);
+          try {
+            const obj = JSON.parse(candidate) as { name?: unknown; arguments?: unknown };
+            if (typeof obj.name === "string" && allowedNames.has(obj.name)) {
+              const argStr =
+                typeof obj.arguments === "string"
+                  ? obj.arguments
+                  : JSON.stringify(obj.arguments ?? {});
+              extracted.push({
+                id: `q4_json_call_${Date.now()}_${extracted.length}`,
+                type: "function",
+                function: { name: obj.name, arguments: argStr },
+              });
+            }
+          } catch {
+            // Not valid JSON; keep scanning
+          }
+          scanFrom = braceEnd + 1;
+        }
+        if (extracted.length > 0) {
+          finalToolCalls = extracted;
+        }
+      }
+
       return {
         ok: true,
         http_status: 200,
         latency_ms: Math.round(performance.now() - started),
-        content: content.trim(),
+        content: finalContent,
         reasoning: reasoning.trim(),
-        tool_calls: [...callsByIdx.values()].filter((c) => c.function.name),
+        tool_calls: finalToolCalls,
         tokens_in: tokensIn,
         tokens_out: tokensOut,
       };
