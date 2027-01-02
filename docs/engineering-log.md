@@ -1,0 +1,76 @@
+# Thermal Engineering Log (`docs/engineering-log.md`)
+
+Append-only record of verified implementation facts, platform/security quirks, edge-case fixes, and observed test/benchmark numbers for `DwwLSM/thermal`.
+
+---
+
+## 2027-01-02 — `@upwardops/thermal-q4` `/try/` Integration (`dev` `2625aab`)
+
+### Architecture & Bundle Hygiene
+- Integrated the standalone `Qwen4-35B-A3B` C++23/WASM + WebGPU engine (`@upwardops/thermal-q4`) as a built-in provider (`id: "thermal-q4-webgpu"`, `preset: "thermal-q4"`) strictly inside `shell/src/trial/`:
+  - Self-contained assembled runtime vendored under `shell/src/trial/vendor/thermal-q4/` (`thermal-q4-st.wasm` = `518.74 kB` / `122.75 kB` gzip; optional COI `-pthread` `thermal-q4-mt` worker).
+  - Kept standalone CI (`pages.yml`) independent of sibling `file:../../thermal-q4` paths.
+  - Configurable CORS + HTTP-Range `base_url` (local Range server or Hugging Face Hub), manifest reachability check, and progressive OPFS boot (repeat boots skip SHA-256 re-hashing via cached `verified_shards.json`).
+- **Desktop bundle isolation verified:** `pnpm build` (`shell/dist/`) contains `0` references to `web-llm`, `MLCEngine`, `UmaResidentEngine`, `createThermalQ4Engine`, `thermal-q4-st`, or `thermal-q4-mt`.
+
+### Edge Case Fixed
+- **TypeScript `TS7016` with `moduleResolution: "Bundler"`:** Importing `./vendor/thermal-q4/index.mjs` required `index.d.mts` adjacent to `index.mjs` (not only `index.d.ts`). Emitted both `index.d.ts` and `index.d.mts`, bringing `pnpm typecheck` back to `0` errors.
+
+---
+
+## 2027-01-02 — OS Sandbox Hardening & First-Class Secret Vault (`dev` `62dc6d2`)
+
+### Platform Isolation Tiers (Honest Capability Reporting)
+`probe_os_sandbox_capabilities()` in `core/src/sandbox.cpp` reports exact host boundaries via `GET /api/sandbox`, `GET /api/config`, and the UI topbar Sandbox Status Badge (`full` | `partial` | `none`):
+
+| Platform | Backend String | Isolation Level | Enforced Guarantees |
+| :--- | :--- | :--- | :--- |
+| **Linux (with `bwrap`)** | `linux-bwrap` / `linux-bwrap+landlock` | `full` | Mount namespace (`--ro-bind / /`, `--bind <ws> <ws>`), `--unshare-net` (unless `allow_network`), `--die-with-parent`, POSIX PGID kill, direct `execve`, scrubbed env |
+| **Linux (without `bwrap`)** | `linux-landlock+pgid` / `linux-pgid` | `partial` | POSIX `setpgid` + `kill(-pid, SIGKILL)` process-tree kill, direct `execve`, scrubbed env |
+| **macOS (with `sandbox-exec`)** | `macos-seatbelt` | `full` | Seatbelt profile restricting `file-write*` to workspace + `/tmp` and denying `network*` unless approved, POSIX PGID kill, direct `execve`, scrubbed env |
+| **macOS (without `sandbox-exec`)** | `macos-pgid` | `partial` | POSIX PGID kill, direct `execve`, scrubbed env |
+| **Windows** | `windows-job+restricted-token` (or `windows-job-object`) | `partial` | Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + `CreateProcessAsUserW` (fallback `CreateProcessW`), direct native `.exe` argv spawn (no `cmd.exe`), scrubbed Unicode env block. Honestly reports `network_isolated=false`, `filesystem_confined=false` |
+| **Browser `/try/`** | `browser-web-worker` | `partial` | Sandboxed Web Worker execution + VFS / File System Access API boundary + isolated IndexedDB Web Crypto vault |
+
+### Policy Engine & Anti-Self-Escalation Contracts
+- **Precedence:** `Deny > Ask > Allow`, fail-closed by default. Headless/unattended `Ask` decisions auto-deny (`"Ask decision auto-denied (fail-closed unattended)"`).
+- **Modes:** `read-only` (blocks `edit_file` and mutating commands), `workspace-write` (default; network commands evaluate to `Ask` unless `allow_network=true`), `danger-full-access` (explicit opt-in).
+- **Strict Mode:** Hard-blocks command execution whenever `capabilities.level == IsolationLevel::None`.
+- **Anti-Self-Escalation Guards:** Checked in `is_anti_self_escalation_path()` (`core/src/tools.cpp`), `PlanPreFilter::evaluate()` (`core/src/prefilter.cpp`), `AtomicToolRuntime::set_approved_allowlist()`, `AtomicToolRuntime::edit_file_impl()`, and mirrored in `shell/src/trial/gates.ts`. Blocks `.git/hooks`, `.git/*`, `.thermal/*`, `proposal.md`, and canonicalized paths inside host config/vault/credential dirs (`~/.thermal`, `~/.ssh`, `~/.aws`, `~/.gnupg`).
+
+### Secret Vault Storage & Redaction Contracts
+- **Desktop (`core/src/secret_vault.cpp`):**
+  - Default user vault uses OS-native credential storage (`CredWriteW`/`CredReadW`/`CredDeleteW` on Windows; Security.framework Keychain on macOS) with plaintext-free metadata in `vault_meta.json`.
+  - Linux, fallback, and isolated test dirs use OpenSSL `AES-256-GCM` encrypted `vault.enc` (`THV1` envelope: 4B magic + 12B IV + 16B tag + ciphertext) + 32-byte `vault.key` (`0600` on POSIX).
+  - Masking format: `hf_••••ceM` (first 3 + `••••` + last 3; `••••` for length `<= 7`).
+- **Browser `/try/` (`shell/src/trial/secret_vault.ts`):**
+  - `IndexedDB` (`thermal_secret_vault_v1`) encrypted via Web Crypto `AES-GCM-256` with a **non-extractable** `CryptoKey` (`extractable: false`), surviving reloads with zero passphrase prompt.
+  - Optional **Session-only** toggle moves active keys to memory and wipes persisted `IndexedDB` rows for shared-machine hygiene.
+  - Strictly excluded from `vfs.ts`, `zip.ts`, and preview `<iframe>`s.
+- **Blind Injection & Deterministic Redaction:**
+  - Prompts include secret **names** only (`Available secrets: ...`); enabled values are injected exclusively into scrubbed child-process / Web Worker environments.
+  - `SecretRedactor` (C++23) & `BrowserSecretVault.redactString/redactValue` (TS) scrub plaintext, URL-encoded (upper/lower `%XX`), Standard Base64 (padded/unpadded), and Base64URL encodings as `[REDACTED:<NAME>]` across tool `stdout`/`stderr`, errors, verification results, and `JsonlEventLog::append()`.
+- **UI & Paste Guard:**
+  - Prominent **Keys** access (sidebar footer, topbar button, `/keys`, `Ctrl+K`), common slot chips (`HF_TOKEN`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`), per-secret session authorization toggle, and **Chat-Composer Paste Guard** (`shell/src/secret_patterns.ts`) offering one-click **Move to Keys & Replace** (`$KEY_NAME`).
+
+### Edge Cases Caught & Fixed During Verification
+1. **Quoted Semicolons vs. Shell Chaining (`core/src/sandbox.cpp`):**
+   - *Symptom:* `test_sandbox_security` failed when running direct-argv `python -c "import os; print(...)"` because the initial metacharacter scanner rejected `;` even inside double quotes.
+   - *Fix:* Made `;`, `|`, `&`, `>`, `<` quote-aware (always blocked outside quotes), kept `` ` ``, `$(`, `${`, `%VAR%`, `^`, `\r`, `\n`, `\0` blocked everywhere, and added a strict `.cmd`/`.bat` shim check rejecting any argument containing `&|><;^%!\r\n`.
+2. **C++ Hex Escape Greedy Parsing (`tests/test_secret_vault.cpp`):**
+   - *Symptom:* `"\xE2\x80\xA2ceM"` triggered `-Whex-escape-sequence` and parsed `\xA2ce` as an out-of-range hex escape.
+   - *Fix:* Split adjacent literal as `"\xE2\x80\xA2" "ceM"`.
+3. **Isolated Test Server Guard for OS Keychain (`core/src/http_server.cpp`):**
+   - *Symptom:* Live browser verification with `THERMAL_CONFIG_DIR` / `THERMAL_VAULT_DIR` pointed at `%TEMP%` still activated Windows Credential Manager because `UserSettings::default_config_path()` also respects `THERMAL_CONFIG_DIR`, making `user_config_path_ == UserSettings::default_config_path()` true.
+   - *Fix:* Updated `ThermalHttpServer` vault initialization to require `std::getenv("THERMAL_CONFIG_DIR") == nullptr && std::getenv("THERMAL_VAULT_DIR") == nullptr` before enabling OS keychain so isolated test servers always use the isolated AES-256-GCM file vault.
+
+### Observed Test & Live Browser Verification Numbers (`62dc6d2`)
+- **Native C++23 CTest (`build/`, g++ 14.2.0 UCRT64, zero warnings):** `13/13` passed (`100%`, `42.07 s` full suite):
+  - `type_state_compile_and_runtime` (`0.05 s`), `openai_compat` (`0.05 s`), `jsonl_log` (`0.08 s`), `tool_gates` (`0.60 s`), `prefilter` (`0.25 s`), `circuit_breaker` (`0.04 s`), `git_rollback` (`3.73 s`), `headless_e2e` (`11.58 s`), `http_sse_bridge` (`11.92 s`; `8.04 s` post-fix), `bench_smoke` (`11.59 s`), `user_settings` (`0.06 s`), `sandbox_security` (`1.61 s`; `1.22 s` post-fix — verifies Win32 Job Object grandchild teardown on timeout & cancel, env scrubbing, Strict Mode, `.git/hooks`/`.thermal/` guards, `Deny > Ask > Allow`), `secret_vault` (`0.42 s`; `0.95 s` post-fix — verifies AES-256-GCM persistence, blind injection, plaintext/URL/Base64 redaction in stdout/stderr/JSONL, `/api/secrets` & `/api/sandbox`).
+- **Frontend Builds & Bundle Hygiene:**
+  - `pnpm typecheck`: `0` errors.
+  - Desktop `pnpm build` (`shell/dist/`): `551 ms`, `index.js` = `119.04 kB` (`28.58 kB` gzip), `index.css` = `33.83 kB` (`6.52 kB` gzip); verified `0` references to `web-llm`, `MLCEngine`, `UmaResidentEngine`, `createThermalQ4Engine`, `thermal-q4-st`, `thermal-q4-mt`, `BrowserSecretVault`, or `thermal_secret_vault_v1`.
+  - Trial `pnpm build:trial` (`site/try/`): `7.30 s`, `thermal-q4-st.wasm` = `518.74 kB` (`122.75 kB` gzip), `web_bridge.js` = `116.30 kB` (`32.04 kB` gzip).
+- **Live Chromium Verification (`0` console errors on both origins):**
+  - **Desktop (`http://127.0.0.1:7796`):** Verified topbar badge `"workspace-write · partial"`, Settings → Permissions card `"OS Isolation: PARTIAL · windows-job+restricted-token"` (`Tree-kill: ✓ · Env scrub: ✓ · Net: ✕ · FS: ✕`), Paste Guard (`hf_••••ceM` → `$HF_TOKEN`), Keys reload persistence, toggle, and delete.
+  - **Online `/try/` (`http://127.0.0.1:7797/thermal/try/`):** Verified `"workspace-write · partial"`, Paste Guard (`ghp••••321` → `$GITHUB_TOKEN`), Keys backend `"IndexedDB · Web Crypto AES-GCM (Non-extractable)"`, Session-only toggle, reload persistence in IndexedDB, zero secret files in VFS, and delete.
