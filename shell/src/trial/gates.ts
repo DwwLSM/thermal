@@ -105,6 +105,7 @@ function stripBulletAndTicks(line: string): string {
     .trim()
     .replace(/^[-*+]\s+/, "")
     .replace(/^\d+\.\s+/, "")
+    .replace(/^\*\*|\*\*$/g, "")
     .replace(/^`|`$/g, "")
     .trim();
 }
@@ -160,6 +161,7 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
   for (const raw of citedLines) {
     const item = stripBulletAndTicks(raw);
     if (!item) continue;
+    if (/^(?:none|\(none\)|n\/a|no existing files?)$/i.test(item)) continue;
     citedCount += 1;
 
     const isNew = /\(new\)|\bnew\b/i.test(item);
@@ -198,7 +200,7 @@ export function runStage1PreFilter(planMd: string, vfs: VirtualWorkspace): PreFi
       }
     }
   }
-  if (citedCount === 0) {
+  if (citedCount === 0 && allowlist.length === 0) {
     errors.push("## cited_files_and_symbols must cite at least one file/symbol");
   }
 
