@@ -121,3 +121,17 @@ Append-only record of verified implementation facts, platform/security quirks, e
   - Trial `npm --prefix shell run build:trial` (`site/try/`): `3.86 s`, `thermal-q4-st.wasm` = `518.74 kB` (`122.75 kB` gzip).
 - **Live `/try/` Closed-Loop E2E (`verify_stage2_try.mjs`, `0` console/page errors):** Verified proactive clarifying questions (`askedClarifying: true`) -> aligned `proposal.md` (`generatedProposal: true`), chat + UI modal Template authoring & IndexedDB persistence (`savedViaChat: "custom-guarantee-track"`, `modalVisible: true`, `instOk: true`), and automatic Post-Execution Intent Verification + Delivery Report (`finalPhase: "Completed"`, `deliveryVerdict: "PASS"`, `4` checks, `reportCardRendered: true`, `delivery_report` / `template_saved` / `template_instantiated` events recorded).
 
+---
+
+## Clean Uncluttered UX, Template-Bound On-Demand Runtimes & `/try/` Polish (`dev` -> `main`, 2027-01-02)
+
+### 1. What Changed
+- **Template-Bound On-Demand Runtimes:** Added optional `runtime` (`none` | `php-preview`) metadata to `IntentTemplate` and `active_runtime` to session state on both Desktop (`core/include/thermal/intent_template.hpp/.cpp`, `core/src/http_server.cpp`) and `/try/` (`shell/src/trial/template_store.ts`, `shell/src/trial/browser_backend.ts`, `shell/src/components/templates.ts`). Marked built-in `php-sqlite-webapp` with `runtime: php-preview`. Default `/try/` Inspector hides `Preview` and does not mount `#thermal-php-preview-layer` or expose PHP tools until a `php-preview` template is instantiated, a `.php` file exists, or the chat/`proposal.md` requests a PHP/web app.
+- **Layout Decluttering, Clipping & SVG Fixes:** Removed duplicate `Templates`/`Keys` buttons from topbar (living cleanly in a 2×2 left sidebar footer that never overflows into the bottom status bar); kept `.topbar` strictly single-row (`white-space: nowrap`) with compact sandbox pill; fixed Templates modal full-width `.modal-head` & single-line `.tmpl-track-pill`; tightened Inspector `Docs` toolbar (`Edit`, `Template`, `Send`) for zero right-edge clipping; added soft word-wrap for `.md`/`.txt` in `Files`; added `.drawer-backdrop` behind `Execution Slide-Over`; replaced all `U+2715` (`✕`) characters across `shell/src/` with crisp inline SVGs (`shell/src/icons.ts`).
+- **First-Time Ergonomics:** Renamed `Push to Exe →` / `Apply & Push to Exe →` to `Send to Execution →` / `Apply & Execute →`; fixed footer model-readiness status to display neutral `Ready · Select Model` when browser WebGPU is unloaded/unavailable (instead of green `Connected` / `API Ready`); preserved `#composer-input` text on failed sends.
+
+### 2. Verification
+- **C++23 CTest (`g++ 13.1.0` UCRT64, `0` warnings):** `14/14` passed (`14.50 s`), including `runtime` metadata assertions in `intent_closed_loop`.
+- **Frontend & Leakage Audit:** `typecheck` `0` errors; desktop `shell/dist/` = `138.31 kB` (`16` modules), `DESKTOP_WASM_COUNT=0`, `DESKTOP_LEAK_COUNT=0`; `build:trial` clean.
+- **Live Chromium Layout & UX E2E (`verify_ux_polish.mjs` @ `1280×820` with both Sidebar + Inspector open, `0` console/page errors):** `17/17` assertions passed (`defaultNoPreviewLayer`, `defaultPreviewTabHidden`, `neutralFooterWhenUnloaded`, `hasSendToExecCopy`, `noDuplicateTopbarBtns`, `preservedComposer`, `topbarSingleRowNoClip`, `sbFooterNoOverlap`, `docsToolbarNoClip`, `markdownSoftWrap`, `hasDrawerBackdrop`, `modalHeaderFullWidth`, `pillsSingleLine`, `noU2715InDom`, `applyExecCopy`, `previewTabAppeared`, `previewLayerMounted`).
+

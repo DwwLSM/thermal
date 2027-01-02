@@ -23,6 +23,7 @@ struct IntentTemplate final {
     std::string title;
     std::string description;
     std::string track{"general"};
+    std::string runtime{"none"};
     std::vector<IntentTemplateParam> params;
     std::string body;
     std::string updated_at;

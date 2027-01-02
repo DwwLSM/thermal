@@ -76,12 +76,23 @@ int main() {
         IntentTemplateStore store(ws);
         const auto builtins = store.list_all();
         assert(builtins.size() >= 2);
+        bool saw_php_runtime = false;
+        for (const auto& b : builtins) {
+            if (b.slug == "php-sqlite-webapp") {
+                assert(b.runtime == "php-preview");
+                saw_php_runtime = true;
+            } else if (b.slug == "bugfix-surgical") {
+                assert(b.runtime == "none");
+            }
+        }
+        assert(saw_php_runtime);
 
         IntentTemplate custom{};
         custom.slug = "api-endpoint-guard";
         custom.title = "Safe API Endpoint";
         custom.description = "Template for REST endpoints with input validation invariants.";
         custom.track = "backend";
+        custom.runtime = "php-preview";
         custom.body =
             "# Proposal — {{endpoint_name}}\n\n"
             "## Objective\nAdd `{{endpoint_name}}` returning `{{response_type}}`.\n\n"

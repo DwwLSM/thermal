@@ -1,4 +1,4 @@
-import type { IntentTemplate, IntentTemplateParam } from "../types";
+import type { IntentTemplate, IntentTemplateParam, TemplateRuntimeKind } from "../types";
 
 const DB_NAME = "thermal_templates_v1";
 const DB_VERSION = 1;
@@ -69,6 +69,7 @@ export function parseTemplateMarkdown(
   let title = "";
   let description = "";
   let track = "general";
+  let runtime: TemplateRuntimeKind = "none";
   let updatedAt = new Date().toISOString();
   const parsedParams: IntentTemplateParam[] = [];
   let body = cleaned;
@@ -86,6 +87,7 @@ export function parseTemplateMarkdown(
       else if (key === "title") title = val;
       else if (key === "description") description = val;
       else if (key === "track" && val) track = val;
+      else if (key === "runtime" && val) runtime = val === "php-preview" ? "php-preview" : "none";
       else if (key === "updated_at" && val) updatedAt = val;
       else if (key === "params" && val) {
         const delim = val.includes("|") ? "|" : ",";
@@ -121,6 +123,7 @@ export function parseTemplateMarkdown(
     title,
     description,
     track,
+    runtime,
     params: discoverTemplateParams(body, parsedParams),
     body: `${body.trim()}\n`,
     updated_at: updatedAt,
@@ -156,6 +159,7 @@ const BUILTIN_TEMPLATES: IntentTemplate[] = [
     description:
       "Tightly scoped fix preserving public APIs and proving completion with an automated test command.",
     track: "bugfix",
+    runtime: "none",
     builtin: true,
     updated_at: "2026-01-01T00:00:00Z",
     params: [
@@ -182,6 +186,7 @@ const BUILTIN_TEMPLATES: IntentTemplate[] = [
     description:
       "Parameterized PHP + SQLite application with XSS/SQLi invariants, syntax lint, and multi-route UX checks.",
     track: "web-php",
+    runtime: "php-preview",
     builtin: true,
     updated_at: "2026-01-01T00:00:00Z",
     params: [
@@ -282,7 +287,12 @@ export class BrowserTemplateStore {
     }
 
     const custom = userRows
-      .map((t) => ({ ...t, builtin: false, params: discoverTemplateParams(t.body, t.params) }))
+      .map((t) => ({
+        ...t,
+        runtime: (t.runtime === "php-preview" ? "php-preview" : "none") as TemplateRuntimeKind,
+        builtin: false,
+        params: discoverTemplateParams(t.body, t.params),
+      }))
       .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
 
     const seen = new Set(custom.map((t) => t.slug));
@@ -319,6 +329,7 @@ export class BrowserTemplateStore {
         title,
         description: String(input.description ?? "").trim(),
         track: String(input.track ?? "general").trim() || "general",
+        runtime: input.runtime === "php-preview" ? "php-preview" : "none",
         params: discoverTemplateParams(body, Array.isArray(input.params) ? input.params : []),
         body: `${body}\n`,
         updated_at: new Date().toISOString(),

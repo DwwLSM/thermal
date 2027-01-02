@@ -1,5 +1,6 @@
+import { CLOSE_ICON_SVG } from "../icons";
 import { escapeHtml, renderMarkdown } from "../markdown";
-import type { IntentTemplate } from "../types";
+import type { IntentTemplate, TemplateRuntimeKind } from "../types";
 
 export interface TemplateModalDraft {
   mode: "browse" | "use" | "edit";
@@ -8,6 +9,7 @@ export interface TemplateModalDraft {
   editSlug: string;
   editTitle: string;
   editTrack: string;
+  editRuntime: TemplateRuntimeKind;
   editDescription: string;
   editBody: string;
   saving: boolean;
@@ -37,6 +39,7 @@ export function renderTemplatesModal(params: {
   const listHtml = templates
     .map((t) => {
       const active = selected?.slug === t.slug && draft.mode !== "edit";
+      const hasRuntime = t.runtime && t.runtime !== "none";
       return `
         <button type="button" class="tmpl-list-item ${active ? "active" : ""}" data-select-tmpl="${escapeHtml(t.slug)}">
           <div class="tmpl-list-top">
@@ -44,7 +47,9 @@ export function renderTemplatesModal(params: {
             <span class="tmpl-track-pill">${escapeHtml(t.track || "general")}</span>
           </div>
           <div class="tmpl-list-sub">
-            <code>${escapeHtml(t.slug)}</code> · ${t.params.length} param${t.params.length === 1 ? "" : "s"}${t.builtin ? " · built-in" : ""}
+            <code>${escapeHtml(t.slug)}</code> · ${t.params.length} param${t.params.length === 1 ? "" : "s"}${
+              hasRuntime ? ` · ${escapeHtml(t.runtime!)}` : ""
+            }${t.builtin ? " · built-in" : ""}
           </div>
         </button>
       `;
@@ -75,6 +80,13 @@ export function renderTemplatesModal(params: {
             <input type="text" id="tmpl-edit-track" value="${escapeHtml(draft.editTrack)}" placeholder="e.g. web-php, backend, bugfix" />
           </label>
           <label class="tmpl-field">
+            <span>Bound Runtime</span>
+            <select id="tmpl-edit-runtime" class="tmpl-select">
+              <option value="none" ${draft.editRuntime !== "php-preview" ? "selected" : ""}>none (Generic workspace)</option>
+              <option value="php-preview" ${draft.editRuntime === "php-preview" ? "selected" : ""}>php-preview (PHP + SQLite live preview)</option>
+            </select>
+          </label>
+          <label class="tmpl-field tmpl-field-full">
             <span>Description</span>
             <input type="text" id="tmpl-edit-desc" value="${escapeHtml(draft.editDescription)}" placeholder="Short description of goals & guarantees" />
           </label>
@@ -115,9 +127,14 @@ export function renderTemplatesModal(params: {
       <div class="tmpl-pane">
         <div class="tmpl-pane-head">
           <div>
-            <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <strong>${escapeHtml(selected.title)}</strong>
               <span class="tmpl-track-pill">${escapeHtml(selected.track || "general")}</span>
+              ${
+                selected.runtime && selected.runtime !== "none"
+                  ? `<span class="tmpl-track-pill runtime">${escapeHtml(selected.runtime)}</span>`
+                  : ""
+              }
               ${selected.builtin ? `<span class="tmpl-track-pill">built-in</span>` : ""}
             </div>
             <div class="tmpl-sub-hint">${escapeHtml(selected.description || "Reusable Intent & Guarantee Template")}</div>
@@ -136,7 +153,7 @@ export function renderTemplatesModal(params: {
         <div class="tmpl-preview-box">${renderMarkdown(renderedPreview)}</div>
         <div class="tmpl-actions">
           <button type="button" class="btn btn-primary" id="btn-apply-template">Apply to proposal.md</button>
-          <button type="button" class="btn btn-emerald" id="btn-apply-and-push-template">Apply &amp; Push to Exe →</button>
+          <button type="button" class="btn btn-emerald" id="btn-apply-and-push-template">Apply &amp; Execute →</button>
         </div>
       </div>
     `;
@@ -155,7 +172,7 @@ export function renderTemplatesModal(params: {
           <div style="display:flex;gap:6px;align-items:center">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-coauthor-template-chat">Co-Author in Chat</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-new-template">+ New Template</button>
-            <button type="button" class="icon-btn" id="btn-close-templates" title="Close">✕</button>
+            <button type="button" class="icon-btn" id="btn-close-templates" title="Close">${CLOSE_ICON_SVG}</button>
           </div>
         </div>
         <div class="tmpl-modal-body">

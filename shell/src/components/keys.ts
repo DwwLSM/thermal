@@ -1,3 +1,4 @@
+import { CLOSE_ICON_SVG } from "../icons";
 import { escapeHtml } from "../markdown";
 import { COMMON_SECRET_SLOTS } from "../secret_patterns";
 import type { SecretMetadata } from "../types";
@@ -103,7 +104,7 @@ export function renderKeysModal(params: KeysModalParams): string {
             <h3>Keys &amp; Secret Vault</h3>
             <span class="sandbox-pill partial" style="font-size:11px">${escapeHtml(formatBackendLabel(backend))}</span>
           </div>
-          <button type="button" class="icon-btn" id="btn-close-keys" title="Close">✕</button>
+          <button type="button" class="icon-btn" id="btn-close-keys" title="Close">${CLOSE_ICON_SVG}</button>
         </div>
 
         <div class="settings-content">

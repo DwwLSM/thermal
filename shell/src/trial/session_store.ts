@@ -5,6 +5,7 @@ import type {
   IntentChatMessage,
   PreFilterState,
   EscalationReport,
+  TemplateRuntimeKind,
 } from "../types";
 
 export interface PersistedSession {
@@ -17,6 +18,7 @@ export interface PersistedSession {
   status_message: string;
   proposal_md: string;
   plan_md: string;
+  active_runtime?: TemplateRuntimeKind;
   plan_rejections: number;
   conflict_demo: boolean;
   intent_messages: IntentChatMessage[];

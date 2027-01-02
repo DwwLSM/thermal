@@ -76,6 +76,7 @@ struct BridgeSessionState final {
     std::string status_message;
     std::string proposal_md;
     std::string plan_md;
+    std::string active_runtime{"none"};
     std::string diff_preview;
     std::filesystem::path jsonl_log_path;
     std::filesystem::path diff_artifact_path;

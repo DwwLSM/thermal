@@ -1,4 +1,5 @@
 import { renderUnifiedDiff } from "../diff_view";
+import { CLOSE_ICON_SVG } from "../icons";
 import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from "../markdown";
 import { renderDeliveryReportCard } from "./stage";
 import type {
@@ -69,13 +70,17 @@ export function renderInspectorDrawer(params: {
   state: SessionState | null;
   events: EventRecord[];
   isTrial: boolean;
+  phpRuntimeEnabled?: boolean;
   phpPreviewStatus?: PhpPreviewStatus | null;
 }): string {
-  const { insp, state, events, isTrial, phpPreviewStatus } = params;
+  const { insp, state, events, isTrial, phpRuntimeEnabled = false, phpPreviewStatus } = params;
+  const showPhpPreview = isTrial && phpRuntimeEnabled;
+  const activeTab: InspectorTab =
+    insp.tab === "preview" && !showPhpPreview ? "files" : insp.tab;
   const cls = insp.open ? "inspector" : "inspector collapsed";
 
   let bodyHtml = "";
-  if (insp.tab === "files") {
+  if (activeTab === "files") {
     const treeHtml = renderTreeNodes(insp.treeByPath, insp.expandedDirs, insp.selectedFile, "", 0);
     const diffText = insp.gitInfo?.diff || state?.diff_preview || "";
     const statusCount = insp.gitInfo?.status_lines?.length ?? 0;
@@ -95,7 +100,8 @@ export function renderInspectorDrawer(params: {
       viewerBody = `<div style="color:var(--text-muted);padding:12px">Binary file preview omitted.</div>`;
     } else {
       const lang = guessLanguageFromPath(insp.selectedFile);
-      viewerBody = `<pre style="margin:0">${highlightCode(insp.selectedFileContent, lang)}</pre>${
+      const shouldWrap = /\.(md|markdown|txt)$/i.test(insp.selectedFile);
+      viewerBody = `<pre class="${shouldWrap ? "file-pre-wrap" : ""}" style="margin:0">${highlightCode(insp.selectedFileContent, lang)}</pre>${
         insp.selectedFileTruncated
           ? `<div style="color:var(--amber);margin-top:8px">Preview truncated at 512 KB.</div>`
           : ""
@@ -128,7 +134,7 @@ export function renderInspectorDrawer(params: {
         <div class="file-viewer-body">${viewerBody}</div>
       </div>
     `;
-  } else if (insp.tab === "docs") {
+  } else if (activeTab === "docs") {
     const rawDoc =
       insp.activeDoc === "proposal"
         ? (state?.proposal_md ?? "")
@@ -148,25 +154,25 @@ export function renderInspectorDrawer(params: {
 
     bodyHtml = `
       <div class="docs-toolbar">
-        <div class="segmented">
+        <div class="segmented docs-seg">
           <button type="button" class="seg-btn ${insp.activeDoc === "proposal" ? "active" : ""}" data-doc-tab="proposal">proposal.md</button>
           <button type="button" class="seg-btn ${insp.activeDoc === "plan" ? "active" : ""}" data-doc-tab="plan">plan.md</button>
           <button type="button" class="seg-btn ${insp.activeDoc === "report" ? "active" : ""}" data-doc-tab="report">Report${state?.delivery_report ? ` (${escapeHtml(state.delivery_report.verdict)})` : ""}</button>
         </div>
-        <div style="display:flex;gap:6px">
+        <div class="docs-actions">
           ${
             insp.activeDoc === "report"
               ? ""
               : insp.editingDoc
-                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-save-doc">Save</button>
-                   <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-doc">Cancel</button>`
-                : `<button type="button" class="btn btn-ghost btn-sm" id="btn-edit-doc">Edit</button>
+                ? `<button type="button" class="btn btn-primary btn-xs" id="btn-save-doc">Save</button>
+                   <button type="button" class="btn btn-ghost btn-xs" id="btn-cancel-doc">Cancel</button>`
+                : `<button type="button" class="btn btn-ghost btn-xs" id="btn-edit-doc">Edit</button>
                    ${
                      insp.activeDoc === "proposal" && rawDoc.trim()
-                       ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-doc-save-template" title="Save proposal.md as reusable template">Template</button>
-                          <button type="button" class="btn btn-primary btn-sm" id="btn-doc-push">Push</button>`
+                       ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-doc-save-template" title="Save proposal.md as reusable template">Template</button>
+                          <button type="button" class="btn btn-primary btn-xs" id="btn-doc-push" title="Send proposal.md to Execution">Send</button>`
                        : insp.activeDoc === "plan" && rawDoc.trim()
-                         ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-doc-verify">Verify</button>`
+                         ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-doc-verify">Verify</button>`
                          : ""
                    }`
           }
@@ -174,7 +180,7 @@ export function renderInspectorDrawer(params: {
       </div>
       <div class="docs-content">${contentHtml}</div>
     `;
-  } else if (isTrial && insp.tab === "preview") {
+  } else if (showPhpPreview && activeTab === "preview") {
     const pv = phpPreviewStatus;
     const urlVal = pv?.url || "/index.php";
     const statusCode = pv?.status ? String(pv.status) : "—";
@@ -272,16 +278,16 @@ export function renderInspectorDrawer(params: {
     <aside class="${cls}" id="inspector-drawer">
       <div class="inspector-head">
         <div class="inspector-tabs">
-          <button type="button" class="insp-tab ${insp.tab === "files" ? "active" : ""}" data-insp-tab="files">Files</button>
-          <button type="button" class="insp-tab ${insp.tab === "docs" ? "active" : ""}" data-insp-tab="docs">Docs</button>
-          <button type="button" class="insp-tab ${insp.tab === "trajectory" ? "active" : ""}" data-insp-tab="trajectory">Trajectory</button>
+          <button type="button" class="insp-tab ${activeTab === "files" ? "active" : ""}" data-insp-tab="files">Files</button>
+          <button type="button" class="insp-tab ${activeTab === "docs" ? "active" : ""}" data-insp-tab="docs">Docs</button>
+          <button type="button" class="insp-tab ${activeTab === "trajectory" ? "active" : ""}" data-insp-tab="trajectory">Trajectory</button>
           ${
-            isTrial
-              ? `<button type="button" class="insp-tab ${insp.tab === "preview" ? "active" : ""}" data-insp-tab="preview">Preview</button>`
+            showPhpPreview
+              ? `<button type="button" class="insp-tab ${activeTab === "preview" ? "active" : ""}" data-insp-tab="preview">Preview</button>`
               : ""
           }
         </div>
-        <button type="button" class="icon-btn" id="btn-close-inspector" title="Close Inspector">✕</button>
+        <button type="button" class="icon-btn" id="btn-close-inspector" title="Close Inspector">${CLOSE_ICON_SVG}</button>
       </div>
       <div class="inspector-body">${bodyHtml}</div>
     </aside>

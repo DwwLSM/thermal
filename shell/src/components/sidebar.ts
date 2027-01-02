@@ -1,3 +1,4 @@
+import { CLOSE_ICON_SVG } from "../icons";
 import { escapeHtml } from "../markdown";
 import type { MaskedUserConfig, SessionSummary, WorkspaceInfo } from "../types";
 
@@ -62,7 +63,7 @@ export function renderSidebar(params: {
               </div>
               <div class="session-actions">
                 <button type="button" class="session-act-btn" data-rename-session="${escapeHtml(s.id)}" title="Rename">✎</button>
-                <button type="button" class="session-act-btn danger" data-delete-session="${escapeHtml(s.id)}" title="Delete">✕</button>
+                <button type="button" class="session-act-btn danger" data-delete-session="${escapeHtml(s.id)}" title="Delete">${CLOSE_ICON_SVG}</button>
               </div>
             </div>
           `;
@@ -110,11 +111,11 @@ export function renderSidebar(params: {
 
       <div class="sidebar-bottom">
         <button type="button" class="sidebar-footer-btn" id="btn-open-templates" title="Intent & Guarantee Templates">
-          <span>📋</span>
+          <span class="sidebar-footer-ico">📋</span>
           <span>Templates</span>
         </button>
         <button type="button" class="sidebar-footer-btn" id="btn-open-keys" title="Keys & Secret Vault">
-          <span>🔑</span>
+          <span class="sidebar-footer-ico">🔑</span>
           <span>Keys</span>
           ${
             totalSecretCount > 0
@@ -123,10 +124,13 @@ export function renderSidebar(params: {
           }
         </button>
         <button type="button" class="sidebar-footer-btn" id="btn-open-settings" title="Settings">
-          <span>⚙</span>
+          <span class="sidebar-footer-ico">⚙</span>
           <span>Settings</span>
         </button>
-        <button type="button" class="icon-btn" id="btn-open-palette" title="Command Palette (Ctrl+K)">⌘</button>
+        <button type="button" class="sidebar-footer-btn" id="btn-open-palette" title="Command Palette (Ctrl+K)">
+          <span class="sidebar-footer-ico">⌘</span>
+          <span>Palette</span>
+        </button>
       </div>
     </aside>
   `;

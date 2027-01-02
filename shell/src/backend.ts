@@ -12,6 +12,7 @@ import type {
   SessionsReply,
   SessionState,
   TemplateInstantiateReply,
+  TemplateRuntimeKind,
   TemplatesReply,
   WebGpuStatus,
   WorkspaceFileReply,
@@ -57,6 +58,7 @@ export interface ThermalBackend {
     title?: string;
     description?: string;
     track?: string;
+    runtime?: TemplateRuntimeKind;
     params?: IntentTemplateParam[];
     body?: string;
     markdown?: string;

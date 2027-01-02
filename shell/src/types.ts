@@ -87,6 +87,8 @@ export interface DeliveryReport {
   auditor: "llm" | "deterministic";
 }
 
+export type TemplateRuntimeKind = "none" | "php-preview";
+
 export interface IntentTemplateParam {
   name: string;
   label?: string;
@@ -99,6 +101,7 @@ export interface IntentTemplate {
   title: string;
   description: string;
   track: string;
+  runtime?: TemplateRuntimeKind;
   params: IntentTemplateParam[];
   body: string;
   updated_at: string;
@@ -329,6 +332,7 @@ export interface SessionState {
   status_message: string;
   proposal_md: string;
   plan_md: string;
+  active_runtime?: TemplateRuntimeKind;
   diff_preview: string;
   jsonl_log_path: string;
   diff_artifact_path: string;

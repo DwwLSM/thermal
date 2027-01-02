@@ -34,6 +34,7 @@ import type {
   SessionState,
   SessionSummary,
   StageMode,
+  TemplateRuntimeKind,
   WebGpuStatus,
 } from "./types";
 
@@ -42,7 +43,7 @@ const isTrialMode = import.meta.env.VITE_THERMAL_MODE === "trial";
 const SLASH_COMMANDS: PopoverOption[] = [
   { label: "/proposal", desc: "Synthesize proposal.md from chat", insert: "/proposal", isCommand: true },
   { label: "/templates", desc: "Open Intent & Guarantee Templates", insert: "/templates", isCommand: true },
-  { label: "/push", desc: "Push proposal.md to Execution stage", insert: "/push", isCommand: true },
+  { label: "/push", desc: "Send proposal.md to Execution stage", insert: "/push", isCommand: true },
   { label: "/approve", desc: "Approve verified plan and run L1", insert: "/approve", isCommand: true },
   { label: "/rollback", desc: "Rollback workspace to Git snapshot", insert: "/rollback", isCommand: true },
   { label: "/new", desc: "Start a new session", insert: "/new", isCommand: true },
@@ -68,6 +69,7 @@ class ThermalWorkbenchApp {
   private webGpuStatus: WebGpuStatus | null = null;
   private thermalQ4Status: WebGpuStatus | null = null;
   private phpPreviewStatus: PhpPreviewStatus | null = null;
+  private phpPreviewOverlayActive = false;
   private localEngineStatus: LocalEngineStatus | null = null;
   private localEngineUrlDraft = "http://127.0.0.1:7788";
   private localEngineConnecting = false;
@@ -145,6 +147,7 @@ class ThermalWorkbenchApp {
     editSlug: "",
     editTitle: "",
     editTrack: "general",
+    editRuntime: "none",
     editDescription: "",
     editBody: "",
     saving: false,
@@ -430,8 +433,32 @@ class ThermalWorkbenchApp {
         this.streaming = { intentText: "", intentReasoning: "", execText: "", execReasoning: "" };
       }
     }
+    if (isTrialMode && this.api.listFiles) {
+      try {
+        const files = await this.api.listFiles();
+        this.flatWorkspaceFiles = files.map((f) => f.path);
+      } catch {
+        // Ignore VFS refresh errors
+      }
+    }
     if (sessRes.ok && sessRes.sessions) this.sessions = sessRes.sessions;
     this.render({ autoScrollFeed: true });
+  }
+
+  private isPhpRuntimeEnabled(): boolean {
+    if (!isTrialMode) return false;
+    if (this.state?.active_runtime === "php-preview") return true;
+    if (this.flatWorkspaceFiles.some((p) => p.toLowerCase().endsWith(".php"))) return true;
+    for (const entries of Object.values(this.insp.treeByPath)) {
+      if (entries.some((e) => e.type === "file" && e.path.toLowerCase().endsWith(".php"))) {
+        return true;
+      }
+    }
+    const phpIntentRe =
+      /\bphp\b|index\.php|\bphp\s+-l\b|\b(?:build|create|run|preview)\b[\s\S]{0,60}\b(?:php|web\s*app|website|sqlite\s+web)\b/i;
+    if (this.state?.proposal_md && phpIntentRe.test(this.state.proposal_md)) return true;
+    if (this.state?.intent_messages?.some((m) => phpIntentRe.test(m.content))) return true;
+    return false;
   }
 
   private async refreshWorkspaceTree(dirPath: string): Promise<void> {
@@ -486,11 +513,16 @@ class ThermalWorkbenchApp {
 
   private syncPhpPreviewOverlay(): void {
     if (!isTrialMode || !this.api?.positionPhpPreview) return;
+    const enabled = this.isPhpRuntimeEnabled();
     const modalBlocking = this.settingsOpen || this.keysOpen || this.paletteOpen || this.templatesOpen;
     const hostEl =
-      !modalBlocking && this.insp.open && this.insp.tab === "preview"
+      enabled && !modalBlocking && this.insp.open && this.insp.tab === "preview"
         ? this.root.querySelector<HTMLElement>("#php-preview-host")
         : null;
+    if (!hostEl && !this.phpPreviewOverlayActive) {
+      return;
+    }
+    this.phpPreviewOverlayActive = Boolean(hostEl);
     this.api.positionPhpPreview(hostEl);
   }
 
@@ -512,13 +544,15 @@ class ThermalWorkbenchApp {
     if (prefillFromProposal && this.state?.proposal_md?.trim()) {
       const raw = this.state.proposal_md.trim();
       const firstHeading = raw.split(/\r?\n/)[0]?.replace(/^#+\s*/, "").trim() || "Custom Proposal Template";
+      const inferredRuntime: TemplateRuntimeKind = /\bphp\b|index\.php/i.test(raw) ? "php-preview" : "none";
       this.tmplDraft = {
         mode: "edit",
         selectedSlug: this.tmplDraft.selectedSlug,
         paramValues: {},
         editSlug: firstHeading.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48),
         editTitle: firstHeading,
-        editTrack: "custom",
+        editTrack: inferredRuntime === "php-preview" ? "web-php" : "custom",
+        editRuntime: inferredRuntime,
         editDescription: "Parameterized template saved from proposal.md",
         editBody: raw,
         saving: false,
@@ -542,11 +576,13 @@ class ThermalWorkbenchApp {
     const t = this.root.querySelector<HTMLInputElement>("#tmpl-edit-title");
     const s = this.root.querySelector<HTMLInputElement>("#tmpl-edit-slug");
     const tr = this.root.querySelector<HTMLInputElement>("#tmpl-edit-track");
+    const rt = this.root.querySelector<HTMLSelectElement>("#tmpl-edit-runtime");
     const d = this.root.querySelector<HTMLInputElement>("#tmpl-edit-desc");
     const b = this.root.querySelector<HTMLTextAreaElement>("#tmpl-edit-body");
     if (t) this.tmplDraft.editTitle = t.value;
     if (s) this.tmplDraft.editSlug = s.value;
     if (tr) this.tmplDraft.editTrack = tr.value;
+    if (rt) this.tmplDraft.editRuntime = rt.value === "php-preview" ? "php-preview" : "none";
     if (d) this.tmplDraft.editDescription = d.value;
     if (b) this.tmplDraft.editBody = b.value;
   }
@@ -564,6 +600,7 @@ class ThermalWorkbenchApp {
         slug: this.tmplDraft.editSlug.trim(),
         title: this.tmplDraft.editTitle.trim(),
         track: this.tmplDraft.editTrack.trim() || "general",
+        runtime: this.tmplDraft.editRuntime,
         description: this.tmplDraft.editDescription.trim(),
         body: this.tmplDraft.editBody,
       });
@@ -743,7 +780,7 @@ class ThermalWorkbenchApp {
       { id: "insp_docs", title: "Inspector: proposal.md / plan.md / Delivery Report", run: () => this.openInspector("docs") },
       { id: "templates", title: "Open Intent & Guarantee Templates", run: () => this.openTemplates(false) },
       { id: "insp_traj", title: "Inspector: Trajectory & Telemetry", run: () => this.openInspector("trajectory") },
-      { id: "push_prop", title: "Push proposal.md to Execution", run: () => this.handlePushProposal() },
+      { id: "push_prop", title: "Send proposal.md to Execution", run: () => this.handlePushProposal() },
       { id: "approve_plan", title: "Approve Verified Plan & Run L1", run: () => this.handleApprovePlan() },
       { id: "rollback", title: "Rollback Workspace to Git Baseline", run: () => this.handleRollback() },
       { id: "keys", title: "Open Keys & Secret Vault", run: () => this.openKeys() },
@@ -894,12 +931,11 @@ class ThermalWorkbenchApp {
       }
     }
 
-    this.composerText = "";
+    const previousComposer = this.composerText;
     this.popoverItems = [];
     if (this.layoutMode === "single") this.stageMode = "intent";
     this.streaming.intentText = "";
     this.streaming.intentReasoning = "";
-    this.render({ autoScrollFeed: true });
 
     const res = await this.api.intentChat(msg, {
       generate_proposal: generateProposal,
@@ -907,8 +943,14 @@ class ThermalWorkbenchApp {
       tier: this.activeTier,
     });
     if (!res.ok) {
+      // Preserve user's drafted message so failed sends (e.g. model not loaded) never lose input.
+      this.composerText = previousComposer || rawMessage;
       this.showToast(res.error ?? "Chat request failed", true);
+      if (res.state) this.state = res.state;
+      this.render();
+      return;
     }
+    this.composerText = "";
     if (res.state) {
       this.state = res.state;
     }
@@ -1238,12 +1280,14 @@ class ThermalWorkbenchApp {
       authorizedSecretCount,
     });
 
+    const phpRuntimeEnabled = this.isPhpRuntimeEnabled();
     const inspectorHtml = renderInspectorDrawer({
       insp: this.insp,
       state: this.state,
       events: this.events,
       isTrial: isTrialMode,
-      phpPreviewStatus: isTrialMode ? this.phpPreviewStatus : null,
+      phpRuntimeEnabled,
+      phpPreviewStatus: phpRuntimeEnabled ? this.phpPreviewStatus : null,
     });
 
     const settingsHtml =
@@ -1586,7 +1630,12 @@ class ThermalWorkbenchApp {
     this.root.querySelectorAll<HTMLElement>("[data-insp-tab]").forEach((el) => {
       el.addEventListener("click", () => {
         const t = el.dataset.inspTab;
-        if (t === "files" || t === "docs" || t === "trajectory" || (isTrialMode && t === "preview")) {
+        if (
+          t === "files" ||
+          t === "docs" ||
+          t === "trajectory" ||
+          (isTrialMode && this.isPhpRuntimeEnabled() && t === "preview")
+        ) {
           this.openInspector(t);
           if (isTrialMode && t === "preview" && this.api.syncAndGotoPhpPreview) {
             void this.api.syncAndGotoPhpPreview(this.phpPreviewStatus?.url || "/index.php").catch(() => {});
@@ -2040,6 +2089,7 @@ class ThermalWorkbenchApp {
         editSlug: "",
         editTitle: "",
         editTrack: "general",
+        editRuntime: "none",
         editDescription: "",
         editBody:
           "# Proposal — {{feature_name}}\n\n" +
@@ -2095,6 +2145,7 @@ class ThermalWorkbenchApp {
         editSlug: chosen.builtin ? `${chosen.slug}-custom` : chosen.slug,
         editTitle: chosen.builtin ? `${chosen.title} (Custom)` : chosen.title,
         editTrack: chosen.track,
+        editRuntime: chosen.runtime === "php-preview" ? "php-preview" : "none",
         editDescription: chosen.description,
         editBody: chosen.body,
         saving: false,

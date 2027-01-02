@@ -23,6 +23,7 @@ import type {
   SessionSummary,
   StreamKind,
   TemplateInstantiateReply,
+  TemplateRuntimeKind,
   TemplatesReply,
   VerificationCommandEvidence,
   WebGpuStatus,
@@ -111,7 +112,11 @@ function deriveTitle(text: string): string {
   return cleaned || "New Session";
 }
 
-function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Record<string, unknown>[] {
+function makeToolSchemas(
+  phase: "Planning" | "Executing",
+  tier: "L1" | "L2",
+  includePhpTools = false
+): Record<string, unknown>[] {
   const readFile = {
     type: "function",
     function: {
@@ -295,7 +300,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
       editFile,
       writeFile,
       runCmd,
-      ...phpTools,
+      ...(includePhpTools ? phpTools : []),
       {
         type: "function",
         function: {
@@ -323,7 +328,7 @@ function makeToolSchemas(phase: "Planning" | "Executing", tier: "L1" | "L2"): Re
     editFile,
     writeFile,
     runCmd,
-    ...phpTools,
+    ...(includePhpTools ? phpTools : []),
     {
       type: "function",
       function: {
@@ -385,6 +390,7 @@ export class BrowserTrialBackend implements ThermalBackend {
   private statusMessage = "Ready";
   private proposalMd = DEFAULT_TRIAL_PROPOSAL;
   private planMd = "";
+  private activeRuntime: TemplateRuntimeKind = "none";
   private planRejections = 0;
   private conflictDemo = false;
   private intentMessages: IntentChatMessage[] = [];
@@ -450,6 +456,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.statusMessage = s.status_message || "Ready";
     this.proposalMd = s.proposal_md ?? DEFAULT_TRIAL_PROPOSAL;
     this.planMd = s.plan_md ?? "";
+    this.activeRuntime = s.active_runtime === "php-preview" ? "php-preview" : "none";
     this.planRejections = s.plan_rejections ?? 0;
     this.conflictDemo = Boolean(s.conflict_demo);
     this.intentMessages = Array.isArray(s.intent_messages) ? [...s.intent_messages] : [];
@@ -474,6 +481,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       status_message: this.statusMessage,
       proposal_md: this.proposalMd,
       plan_md: this.planMd,
+      active_runtime: this.activeRuntime,
       plan_rejections: this.planRejections,
       conflict_demo: this.conflictDemo,
       intent_messages: [...this.intentMessages],
@@ -618,6 +626,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       status_message: this.statusMessage,
       proposal_md: this.proposalMd,
       plan_md: this.planMd,
+      active_runtime: this.activeRuntime,
       diff_preview: this.vfs.unifiedDiff(),
       jsonl_log_path: `indexeddb://${this.runId}.jsonl`,
       diff_artifact_path: `indexeddb://${this.runId}.diff`,
@@ -1279,13 +1288,13 @@ export class BrowserTrialBackend implements ThermalBackend {
           `Before I lock in \`proposal.md\` for workspace (${filesList}), let's align on 3 quick guarantees:\n\n` +
           `1. **Scope & Files**: Should changes stay strictly within the target module? *(Default: minimal surgical diff only.)*\n` +
           `2. **Invariants & Safety**: Which public APIs, data schemas, or security rules must never regress? *(Default: preserve existing exports and input safety.)*\n` +
-          `3. **Acceptance Proof**: Which command proves completion? *(Default: \`node tests/test_math.js\` or \`php -l\` exits with code 0.)*\n\n` +
+          `3. **Acceptance Proof**: Which command proves completion? *(Default: \`node tests/test_math.js\` exits with code 0.)*\n\n` +
           `Reply with your preferences, or click **Draft Proposal** to accept the recommended defaults.`;
       } else {
         const generatedProposal = `# Proposal\n\n## Objective\n${
           trimmed || "Fix `add(a, b)` in `src/math.js` so `node tests/test_math.js` exits with code 0."
         }\n\n## Invariants\n- Preserve existing exports (\`add\`, \`clamp\`, \`formatSum\`).\n- Verify via \`node tests/test_math.js\` in the sandboxed Web Worker.\n\n## Non-Goals\n- Do not modify \`proposal.md\`.\n- Do not expand beyond the approved diff-path allowlist without L2 escalation.\n\n## Acceptance\n- \`node tests/test_math.js\` exits with code 0.\n`;
-        reply = `Aligned intent and guarantees grounded in workspace files (${filesList}). Review and click **Push to Exe →**.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``;
+        reply = `Aligned intent and guarantees grounded in workspace files (${filesList}). Review and click **Send to Execution →**.\n\n\`\`\`markdown\n${generatedProposal}\`\`\``;
         this.proposalMd = generatedProposal;
         await this.vfs.writeAndSync("proposal.md", generatedProposal);
         proposalUpdated = true;
@@ -2113,7 +2122,7 @@ export class BrowserTrialBackend implements ThermalBackend {
       },
     ];
 
-    const tools = makeToolSchemas("Executing", activeTier);
+    const tools = makeToolSchemas("Executing", activeTier, this.shouldEnablePhpRuntime());
     let lastVerifyExit = -1;
     const verificationEvidence: VerificationCommandEvidence[] = [];
     const maxIters = Math.max(4, this.settings.permissions.max_iterations || 24);
@@ -2431,6 +2440,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     title?: string;
     description?: string;
     track?: string;
+    runtime?: TemplateRuntimeKind;
     params?: IntentTemplateParam[];
     body?: string;
     markdown?: string;
@@ -2481,6 +2491,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     }
     const rendered = renderTemplateBody(tmpl, values || {});
     this.proposalMd = rendered;
+    this.activeRuntime = tmpl.runtime === "php-preview" ? "php-preview" : "none";
     await this.vfs.writeAndSync("proposal.md", rendered);
     if (this.title === "New Session") {
       this.title = deriveTitle(rendered);
@@ -2489,6 +2500,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.emit("intent", "template_instantiated", {
       slug: tmpl.slug,
       title: tmpl.title,
+      runtime: this.activeRuntime,
       values,
       proposal_md: rendered,
     });
@@ -2659,6 +2671,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.phase = "Idle";
     this.tier = this.settings.planner_tier;
     this.planMd = "";
+    this.activeRuntime = "none";
     this.proposalMd = this.vfs.read("proposal.md") ?? DEFAULT_TRIAL_PROPOSAL;
     this.planRejections = 0;
     this.intentMessages = [];
@@ -2737,6 +2750,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     this.vfs.resetToStarter(this.conflictDemo);
     this.proposalMd = DEFAULT_TRIAL_PROPOSAL;
     this.planMd = "";
+    this.activeRuntime = "none";
     this.phase = "Idle";
     this.prefilter = undefined;
     this.intentAudit = undefined;
@@ -2760,6 +2774,15 @@ export class BrowserTrialBackend implements ThermalBackend {
   // ------------------------------------------------------------------
   // PHP Flow Studio #/embed Live Preview & Browser-Automation Bridge
   // ------------------------------------------------------------------
+
+  private shouldEnablePhpRuntime(): boolean {
+    if (this.activeRuntime === "php-preview") return true;
+    if (this.vfs.entries().some((e) => e.path.toLowerCase().endsWith(".php"))) return true;
+    const phpIntentRe = /\bphp\b|index\.php|\bphp\s+-l\b|\b(?:build|create|run|preview)\b[\s\S]{0,60}\b(?:php|web\s*app|website|sqlite\s+web)\b/i;
+    if (phpIntentRe.test(this.proposalMd)) return true;
+    if (this.intentMessages.some((m) => phpIntentRe.test(m.content))) return true;
+    return false;
+  }
 
   private vfsFilesRecord(): Record<string, string> {
     return Object.fromEntries(this.vfs.snapshotAll());
@@ -2860,6 +2883,7 @@ export class BrowserTrialBackend implements ThermalBackend {
     tool: string,
     args: Record<string, unknown> = {}
   ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+    this.activeRuntime = "php-preview";
     try {
       const files = this.vfsFilesRecord();
       let res: unknown;

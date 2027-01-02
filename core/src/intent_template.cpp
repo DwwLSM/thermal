@@ -69,6 +69,7 @@ std::vector<IntentTemplate> make_builtin_templates() {
     bugfix.description =
         "Tightly scoped fix preserving public APIs and proving completion with an automated test command.";
     bugfix.track = "bugfix";
+    bugfix.runtime = "none";
     bugfix.builtin = true;
     bugfix.updated_at = "2026-01-01T00:00:00Z";
     bugfix.params = {
@@ -96,6 +97,7 @@ std::vector<IntentTemplate> make_builtin_templates() {
     php_app.description =
         "Parameterized PHP + SQLite application with XSS/SQLi invariants, syntax lint, and multi-route UX checks.";
     php_app.track = "web-php";
+    php_app.runtime = "php-preview";
     php_app.builtin = true;
     php_app.updated_at = "2026-01-01T00:00:00Z";
     php_app.params = {
@@ -143,6 +145,7 @@ nlohmann::json IntentTemplate::to_json() const {
         {"title", title},
         {"description", description},
         {"track", track},
+        {"runtime", runtime.empty() ? std::string{"none"} : runtime},
         {"params", std::move(p_arr)},
         {"body", body},
         {"updated_at", updated_at},
@@ -263,6 +266,8 @@ std::optional<IntentTemplate> IntentTemplateStore::parse_markdown(
                         tmpl.description = val;
                     } else if (key == "track" && !val.empty()) {
                         tmpl.track = val;
+                    } else if (key == "runtime" && !val.empty()) {
+                        tmpl.runtime = (val == "php-preview") ? "php-preview" : "none";
                     } else if (key == "updated_at") {
                         tmpl.updated_at = val;
                     } else if (key == "params" && !val.empty()) {
@@ -332,6 +337,9 @@ std::string IntentTemplateStore::serialize_markdown(const IntentTemplate& tmpl) 
     oss << "title: " << tmpl.title << "\n";
     oss << "description: " << tmpl.description << "\n";
     oss << "track: " << (tmpl.track.empty() ? "general" : tmpl.track) << "\n";
+    if (!tmpl.runtime.empty() && tmpl.runtime != "none") {
+        oss << "runtime: " << tmpl.runtime << "\n";
+    }
     if (!tmpl.params.empty()) {
         oss << "params: ";
         for (std::size_t i = 0; i < tmpl.params.size(); ++i) {
@@ -464,6 +472,7 @@ bool IntentTemplateStore::save(
     if (trim(tmpl.track).empty()) {
         tmpl.track = "general";
     }
+    tmpl.runtime = (trim(tmpl.runtime) == "php-preview") ? "php-preview" : "none";
     tmpl.params = discover_params(tmpl.body, tmpl.params);
     tmpl.updated_at = utc_now_iso();
     tmpl.builtin = false;

@@ -14,6 +14,7 @@ import type {
   SessionsReply,
   SessionState,
   TemplateInstantiateReply,
+  TemplateRuntimeKind,
   TemplatesReply,
   WebGpuStatus,
   WorkspaceFileReply,
@@ -212,6 +213,7 @@ export class WebWorkbenchBackend implements ThermalBackend {
     title?: string;
     description?: string;
     track?: string;
+    runtime?: TemplateRuntimeKind;
     params?: IntentTemplateParam[];
     body?: string;
     markdown?: string;

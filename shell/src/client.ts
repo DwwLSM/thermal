@@ -11,6 +11,7 @@ import type {
   SessionsReply,
   SessionState,
   TemplateInstantiateReply,
+  TemplateRuntimeKind,
   TemplatesReply,
   WorkspaceFileReply,
   WorkspaceGitReply,
@@ -111,6 +112,7 @@ export class HttpBackend implements ThermalBackend {
     title?: string;
     description?: string;
     track?: string;
+    runtime?: TemplateRuntimeKind;
     params?: IntentTemplateParam[];
     body?: string;
     markdown?: string;

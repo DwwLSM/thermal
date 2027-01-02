@@ -362,6 +362,7 @@ nlohmann::json BridgeSessionState::to_json() const {
         {"status_message", status_message},
         {"proposal_md", proposal_md},
         {"plan_md", plan_md},
+        {"active_runtime", active_runtime.empty() ? std::string{"none"} : active_runtime},
         {"diff_preview", diff_preview},
         {"jsonl_log_path", jsonl_log_path.generic_string()},
         {"diff_artifact_path", diff_artifact_path.generic_string()},
@@ -1076,6 +1077,7 @@ nlohmann::json ThermalHttpServer::handle_save_template(const nlohmann::json& bod
         tmpl.title = body.value("title", std::string{});
         tmpl.description = body.value("description", std::string{});
         tmpl.track = body.value("track", std::string{"general"});
+        tmpl.runtime = body.value("runtime", std::string{"none"});
         tmpl.body = body.value("body", std::string{});
         if (body.contains("params") && body["params"].is_array()) {
             for (const auto& p : body["params"]) {
@@ -1153,6 +1155,7 @@ nlohmann::json ThermalHttpServer::handle_instantiate_template(const nlohmann::js
         std::lock_guard<std::mutex> lock(state_mu_);
         ensure_log_locked();
         session_.proposal_md = rendered;
+        session_.active_runtime = tmpl->runtime.empty() ? std::string{"none"} : tmpl->runtime;
         write_text(config_.workspace_root / "proposal.md", rendered);
         if (session_.title == "New Session" || session_.title == session_.run_id) {
             session_.title = derive_title_from_text(rendered);
@@ -1161,6 +1164,7 @@ nlohmann::json ThermalHttpServer::handle_instantiate_template(const nlohmann::js
         active_log_->append("intent", "template_instantiated", session_.phase, session_.tier,
                             {{"slug", tmpl->slug},
                              {"title", tmpl->title},
+                             {"runtime", session_.active_runtime},
                              {"values", values},
                              {"proposal_md", rendered}});
         refresh_telemetry_locked();
@@ -1307,6 +1311,9 @@ nlohmann::json ThermalHttpServer::handle_load_session(const nlohmann::json& body
         } else if (ev.type == "template_instantiated") {
             if (ev.payload.contains("proposal_md") && ev.payload["proposal_md"].is_string()) {
                 restored.proposal_md = ev.payload["proposal_md"].get<std::string>();
+            }
+            if (ev.payload.contains("runtime") && ev.payload["runtime"].is_string()) {
+                restored.active_runtime = ev.payload["runtime"].get<std::string>();
             }
         }
     }

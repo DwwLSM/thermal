@@ -1,3 +1,4 @@
+import { CHECK_ICON_SVG, CLOSE_ICON_SVG, ERROR_ICON_SVG } from "../icons";
 import { escapeHtml } from "../markdown";
 import type {
   ConfigTestReply,
@@ -395,8 +396,8 @@ export function renderSettingsModal(params: {
                 testResult
                   ? `<div class="test-result ${testResult.ok ? "ok" : "err"}" style="margin-top:8px">${
                       testResult.ok
-                        ? `✓ ${escapeHtml(testResult.reply_preview || "Manifest reachable")}`
-                        : `✕ ${escapeHtml(testResult.error ?? "Manifest check failed")}`
+                        ? `${CHECK_ICON_SVG} ${escapeHtml(testResult.reply_preview || "Manifest reachable")}`
+                        : `${ERROR_ICON_SVG} ${escapeHtml(testResult.error ?? "Manifest check failed")}`
                     }</div>`
                   : ""
               }
@@ -473,8 +474,8 @@ export function renderSettingsModal(params: {
                 testResult
                   ? `<div class="test-result ${testResult.ok ? "ok" : "err"}">${
                       testResult.ok
-                        ? `✓ Connected (${testResult.http_status}, ${testResult.latency_ms}ms) · ${escapeHtml(testResult.model)}`
-                        : `✕ Failed (HTTP ${testResult.http_status}): ${escapeHtml(testResult.error ?? "Connection error")}`
+                        ? `${CHECK_ICON_SVG} Connected (${testResult.http_status}, ${testResult.latency_ms}ms) · ${escapeHtml(testResult.model)}`
+                        : `${ERROR_ICON_SVG} Failed (HTTP ${testResult.http_status}): ${escapeHtml(testResult.error ?? "Connection error")}`
                     }</div>`
                   : ""
               }
@@ -561,8 +562,8 @@ export function renderSettingsModal(params: {
                     <span class="phase-dot ${caps.level === "full" ? "success" : caps.level === "partial" ? "warn" : "error"}"></span>
                     OS Isolation: ${escapeHtml(caps.level.toUpperCase())} · ${escapeHtml(caps.backend)}
                   </span>
-                  <span style="font-size:11.5px;color:var(--text-muted)">
-                    Tree-kill: ${caps.process_tree_kill ? "✓" : "✕"} · Env scrub: ${caps.env_scrubbing ? "✓" : "✕"} · Net: ${caps.network_isolated ? "✓" : "✕"} · FS: ${caps.filesystem_confined ? "✓" : "✕"}
+                  <span class="sandbox-cap-flags">
+                    Tree-kill: ${caps.process_tree_kill ? CHECK_ICON_SVG : ERROR_ICON_SVG} · Env scrub: ${caps.env_scrubbing ? CHECK_ICON_SVG : ERROR_ICON_SVG} · Net: ${caps.network_isolated ? CHECK_ICON_SVG : ERROR_ICON_SVG} · FS: ${caps.filesystem_confined ? CHECK_ICON_SVG : ERROR_ICON_SVG}
                   </span>
                 </div>
                 <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(caps.detail)}</div>
@@ -686,9 +687,9 @@ export function renderSettingsModal(params: {
               </div>
               ${
                 localEngineStatus?.connected
-                  ? `<div class="test-result ok">✓ Connected to local thermal-core (${escapeHtml(localEngineStatus.version || "local")}) at ${escapeHtml(localEngineStatus.url)}</div>`
+                  ? `<div class="test-result ok">${CHECK_ICON_SVG} Connected to local thermal-core (${escapeHtml(localEngineStatus.version || "local")}) at ${escapeHtml(localEngineStatus.url)}</div>`
                   : localEngineStatus?.error
-                    ? `<div class="test-result err">✕ ${escapeHtml(localEngineStatus.error)}</div>`
+                    ? `<div class="test-result err">${ERROR_ICON_SVG} ${escapeHtml(localEngineStatus.error)}</div>`
                     : ""
               }
             </div>`
@@ -760,7 +761,7 @@ export function renderSettingsModal(params: {
                     ? "Workspace"
                     : "General"
             }</h3>
-            <button type="button" class="icon-btn" id="btn-close-settings" title="Close">✕</button>
+            <button type="button" class="icon-btn" id="btn-close-settings" title="Close">${CLOSE_ICON_SVG}</button>
           </div>
           <div class="settings-content">${bodyHtml}</div>
           <div class="settings-footer">

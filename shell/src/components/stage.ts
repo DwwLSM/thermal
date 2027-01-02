@@ -1,4 +1,5 @@
 import { countDiffStats, renderUnifiedDiff } from "../diff_view";
+import { CLOSE_ICON_SVG } from "../icons";
 import { escapeHtml, guessLanguageFromPath, highlightCode, renderMarkdown } from "../markdown";
 import type { DetectedSecret } from "../secret_patterns";
 import type {
@@ -383,7 +384,7 @@ function renderIntentStream(params: {
         </div>
         <div class="workflow-desc">${renderMarkdown(firstLine.slice(0, 180))}</div>
         <div class="workflow-actions">
-          <button type="button" class="btn btn-primary" id="btn-push-proposal" ${state.busy ? "disabled" : ""}>Push to Exe →</button>
+          <button type="button" class="btn btn-primary" id="btn-push-proposal" ${state.busy ? "disabled" : ""}>Send to Execution →</button>
         </div>
       </div>
     `);
@@ -419,7 +420,7 @@ function renderExecutionStream(params: {
         <p>Push a proposal from Intent to inspect the repo, draft <code>plan.md</code>, verify through Stage 1/2 gates, and execute under L1/L2 controls.</p>
         ${
           state?.proposal_md?.trim()
-            ? `<button type="button" class="btn btn-primary" id="btn-push-proposal-exec">Push Proposal to Exe →</button>`
+            ? `<button type="button" class="btn btn-primary" id="btn-push-proposal-exec">Send to Execution →</button>`
             : `<button type="button" class="btn btn-ghost" id="btn-go-intent">Switch to Intent Chat</button>`
         }
       </div>
@@ -605,7 +606,6 @@ export function renderMainStage(params: {
     localEngineStatus,
     sandboxInfo,
     detectedSecret,
-    authorizedSecretCount = 0,
   } = params;
 
   const phase = state?.phase ?? "Idle";
@@ -654,15 +654,16 @@ export function renderMainStage(params: {
       </div>
     `;
   } else {
-    // Drawer layout: Intent primary + Execution slide-over overlay
+    // Drawer layout: Intent primary + dimmed backdrop + Execution slide-over overlay
     stageBodyHtml = `
       <div class="pane-surface">
         <div class="feed-scroll" id="intent-feed-scroll"><div class="feed-inner">${intentHtml}</div></div>
       </div>
+      <div class="drawer-backdrop" data-layout-mode="single" aria-hidden="true"></div>
       <div class="pane-surface pane-exec-overlay">
         <div class="pane-subhead">
           <span>Execution Slide-Over</span>
-          <button type="button" class="icon-btn" data-layout-mode="single" title="Close overlay">✕</button>
+          <button type="button" class="icon-btn" data-layout-mode="single" title="Close overlay">${CLOSE_ICON_SVG}</button>
         </div>
         <div class="feed-scroll" id="exec-feed-scroll"><div class="feed-inner">${execHtml}</div></div>
       </div>
@@ -735,35 +736,8 @@ export function renderMainStage(params: {
             title="${escapeHtml(sbTooltip)}"
           >
             <span class="phase-dot ${sbLevel === "full" ? "success" : sbLevel === "partial" ? "warn" : "error"}"></span>
-            <span>${escapeHtml(sbMode)}${sbStrict ? " · strict" : ""} · ${escapeHtml(sbLevel)}</span>
+            <span>${escapeHtml(sbMode)}${sbStrict ? " · strict" : ""}</span>
           </button>
-          <button
-            type="button"
-            class="pill-btn"
-            id="btn-topbar-templates"
-            title="Intent & Guarantee Templates"
-          >
-            📋 Templates
-          </button>
-          <button
-            type="button"
-            class="pill-btn"
-            id="btn-topbar-keys"
-            title="Keys & Secret Vault"
-          >
-            🔑 Keys${authorizedSecretCount > 0 ? ` (${authorizedSecretCount})` : ""}
-          </button>
-          ${
-            isTrial
-              ? localEngineStatus?.connected
-                ? `<button type="button" class="trial-pill local-connected" id="btn-topbar-engine" title="Connected to local thermal-core"><span class="phase-dot success"></span>Local Engine</button>`
-                : webGpuStatus?.state === "ready"
-                  ? `<button type="button" class="trial-pill webgpu-ready" id="btn-topbar-engine" title="On-device WebGPU ready"><span class="phase-dot success"></span>WebGPU Ready</button>
-                     <a class="pill-btn" href="https://github.com/DwwLSM/thermal/releases" target="_blank" rel="noopener">Desktop</a>`
-                  : `<button type="button" class="trial-pill" id="btn-topbar-engine" title="Configure WebGPU, External API, or Local Engine">Web Workbench</button>
-                     <a class="pill-btn" href="https://github.com/DwwLSM/thermal/releases" target="_blank" rel="noopener">Desktop</a>`
-              : ""
-          }
           <div class="segmented" title="Layout Mode">
             <button type="button" class="seg-btn ${layoutMode === "single" ? "active" : ""}" data-layout-mode="single" title="Single Pane">Single</button>
             <button type="button" class="seg-btn ${layoutMode === "split" ? "active" : ""}" data-layout-mode="split" title="Split View">Split</button>
@@ -810,19 +784,38 @@ export function renderMainStage(params: {
 
       <footer class="footer-bar">
         <div class="footer-group">
-          <span><span class="conn-dot ${connected ? "" : "offline"}"></span> ${
-            isTrial && localEngineStatus?.connected
-              ? `Local Engine (${escapeHtml(localEngineStatus.url)})`
-              : connected
-                ? "Connected"
-                : "Reconnecting"
-          }</span>
+          ${(() => {
+            if (isTrial && localEngineStatus?.connected) {
+              return `<span><span class="conn-dot"></span> Local Engine (${escapeHtml(localEngineStatus.url)})</span>`;
+            }
+            if (isTrial && !config?.mock_mode) {
+              const intentPid = config?.intent_provider_id || config?.l2_provider_id || "";
+              const usingBrowserModel =
+                intentPid === "browser-webgpu" ||
+                intentPid === "thermal-q4-webgpu" ||
+                config?.intent?.base_url === "webgpu://local";
+              const gpuReady = webGpuStatus?.state === "ready";
+              const gpuLoading = webGpuStatus?.state === "loading";
+              if (usingBrowserModel) {
+                if (gpuReady) {
+                  return `<span><span class="conn-dot"></span> WebGPU Ready</span>`;
+                }
+                if (gpuLoading) {
+                  return `<span><span class="conn-dot loading"></span> Loading Model (${Math.round((webGpuStatus?.progress ?? 0) * 100)}%)…</span>`;
+                }
+                return `<span><span class="conn-dot neutral"></span> Ready · Select Model</span>`;
+              }
+              if (hasKey) {
+                return `<span><span class="conn-dot"></span> API Ready</span>`;
+              }
+              return `<span><span class="conn-dot neutral"></span> Ready · Select Model</span>`;
+            }
+            if (isTrial && config?.mock_mode) {
+              return `<span><span class="conn-dot"></span> Offline Demo</span>`;
+            }
+            return `<span><span class="conn-dot ${connected ? "" : "offline"}"></span> ${connected ? "Connected" : "Reconnecting"}</span>`;
+          })()}
           <span>${escapeHtml(activeTier)} · ${escapeHtml(activeModel)}</span>
-          ${
-            isTrial && webGpuStatus?.state === "loading"
-              ? `<span style="color:var(--accent)">WebGPU loading ${Math.round(webGpuStatus.progress * 100)}%…</span>`
-              : ""
-          }
         </div>
         <div class="footer-group">
           ${totalTok > 0 ? `<span>${tokLabel}</span>` : ""}
