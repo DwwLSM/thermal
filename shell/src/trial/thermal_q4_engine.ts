@@ -159,11 +159,14 @@ export class ThermalQ4BrowserEngine {
         if (!this.engine) {
           this.engine = mod.createThermalQ4Engine({
             onStatus: (st) => {
+              // Do not downgrade an already-ready engine back to "loading" when
+              // background Layer-1 N-gram PLE sync emits progress updates.
+              const alreadyReady = this.status.state === "ready" && st.state === "loading";
               this.status = {
                 ...this.status,
                 modelId,
-                state: st.state,
-                progress: st.progress,
+                state: alreadyReady ? "ready" : st.state,
+                progress: alreadyReady ? 1 : st.progress,
                 progressText: st.progressText,
                 error: st.error,
               };
@@ -172,7 +175,10 @@ export class ThermalQ4BrowserEngine {
             onNgramAttached: () => {
               this.status = {
                 ...this.status,
+                state: "ready",
+                progress: 1,
                 progressText: `${modelId} ready on WebGPU (Layer-1 N-gram PLE hot-attached)`,
+                error: undefined,
               };
               this.notify();
             },

@@ -20,6 +20,7 @@ runs/
 .env
 .env.local
 thermal.local.json
+tmp_demo_video/
 
 # Node / Shell
 shell/node_modules/
